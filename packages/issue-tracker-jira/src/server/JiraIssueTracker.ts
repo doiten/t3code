@@ -38,7 +38,7 @@ const DESCRIPTOR: StandaloneIssueTrackerDescriptor = {
     label: "API token or access token",
     helpUrl: "https://id.atlassian.com/manage-profile/security/api-tokens",
     fields: [
-      { key: "site", label: "Site or Data Center URL", placeholder: "yourteam.atlassian.net" },
+      { key: "site", label: "Site or server URL", placeholder: "yourteam.atlassian.net" },
       {
         key: "email",
         label: "Account email (Cloud only)",
@@ -408,9 +408,15 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
         const assignee =
           input.assignee === undefined
             ? null
-            : ((yield* jira.findUsers(input.assignee)).find((user) =>
-                sameText(user.displayName, input.assignee!),
-              )?.accountId ?? input.assignee);
+            : yield* jira
+                .findUsers(input.assignee)
+                .pipe(
+                  Effect.map(
+                    (users) =>
+                      (findById(users, input.assignee!) ?? findByName(users, input.assignee!))
+                        ?.accountId ?? input.assignee!,
+                  ),
+                );
         // `ENG-12`, `#12` or `12` also asks for that one issue of this project.
         const reference =
           input.query === undefined

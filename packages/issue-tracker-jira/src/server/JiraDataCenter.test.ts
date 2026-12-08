@@ -134,7 +134,19 @@ describe("JiraIssueTracker on Data Center", () => {
       workspace: "acme.atlassian.net",
       key: "ENG-7",
     });
-    expect(parse("http://jira.acme.test/browse/PROJ-1")).toBeNull();
+    expect(parse("http://jira.acme.test/browse/PROJ-1")).toEqual({
+      host: "atlassian.net",
+      workspace: "jira.acme.test",
+      scope: "PROJ",
+      key: "PROJ-1",
+    });
+    expect(parse("http://192.0.2.10:8080/browse/PROJ-12")).toEqual({
+      host: "atlassian.net",
+      workspace: "192.0.2.10:8080",
+      scope: "PROJ",
+      key: "PROJ-12",
+    });
+    expect(parse("ftp://jira.acme.test/browse/PROJ-1")).toBeNull();
     expect(parse("https://jira.acme.test/browse/PROJ-1/edit")).toBeNull();
   });
 
@@ -214,18 +226,34 @@ describe("JiraIssueTracker on Data Center", () => {
     }),
   );
 
+  it.effect("vets a plain http self-hosted server URL with port", () =>
+    Effect.gen(function* () {
+      const { tracker, requests } = fakeDataCenter({
+        "GET /serverInfo": () => ({ version: "8.22.0", versionNumbers: [8, 22, 0] }),
+        "GET /myself": () => user("julius", "Julius"),
+        "GET /project": () => [{ key: "PROJ", name: "Project" }],
+      });
+      const api = yield* tracker;
+      const probe = yield* api.probeCredential({
+        token: "pat_http",
+        fields: { site: "http://192.0.2.10:8080/" },
+      });
+      expect(probe).toEqual({
+        account: "Julius",
+        workspace: "192.0.2.10:8080",
+        scopes: [{ key: "PROJ", name: "Project" }],
+      });
+      expect(new Set(requests.map((request) => request.origin))).toEqual(
+        new Set(["http://192.0.2.10:8080"]),
+      );
+    }),
+  );
+
   it.effect("refuses a Data Center connection it cannot reach with a bearer", () =>
     Effect.gen(function* () {
       const { tracker, requests } = fakeDataCenter({});
       const api = yield* tracker;
-      // Plain http would send the token in the clear.
-      for (const site of [
-        "jira.corp",
-        "http://jira.corp",
-        "ftp://jira.corp",
-        "https://user:pw@jira.corp",
-        "",
-      ]) {
+      for (const site of ["jira.corp", "ftp://jira.corp", "https://user:pw@jira.corp", ""]) {
         const refused = yield* api
           .probeCredential({ token: "t", fields: { site } })
           .pipe(Effect.flip);
@@ -618,14 +646,23 @@ describe("JiraIssueTracker on Data Center", () => {
         expect(moved.detail).toBe(
           "Jira moved to https://new.corp/jira. Connect with that address as the server URL.",
         );
-        const insecure = yield* read(
+        const movedHttp = yield* read(
           new Response("", {
             status: 301,
-            headers: { location: "http://new.corp/jira/rest/api/2/myself" },
+            headers: { location: "http://new.corp:8080/jira/rest/api/2/myself" },
           }),
         );
-        expect(insecure.detail).toContain("HTTPS");
-        expect(insecure.detail).not.toContain("http://new.corp");
+        expect(movedHttp.detail).toBe(
+          "Jira moved to http://new.corp:8080/jira. Connect with that address as the server URL.",
+        );
+        const unusable = yield* read(
+          new Response("", {
+            status: 301,
+            headers: { location: "ftp://new.corp/jira/rest/api/2/myself" },
+          }),
+        );
+        expect(unusable.detail).toContain("cannot connect to");
+        expect(unusable.detail).not.toContain("ftp://new.corp");
       }),
     );
 

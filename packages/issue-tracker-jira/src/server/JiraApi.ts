@@ -37,14 +37,12 @@ const UserProfile = {
 
 /** Cloud names a person by `accountId`; Data Center by login (`name`), or `key` on old accounts. */
 const User = Schema.Struct({
-  accountId: Schema.optional(Schema.String),
-  name: Schema.optional(Schema.String),
-  key: Schema.optional(Schema.String),
+  accountId: Schema.optional(Schema.NullOr(Schema.String)),
+  name: Schema.optional(Schema.NullOr(Schema.String)),
+  key: Schema.optional(Schema.NullOr(Schema.String)),
   ...UserProfile,
 }).pipe(
-  Schema.check(
-    Schema.makeFilter((user) => (user.accountId ?? user.name ?? user.key) !== undefined),
-  ),
+  Schema.check(Schema.makeFilter((user) => (user.accountId ?? user.name ?? user.key) != null)),
   Schema.decodeTo(
     Schema.Struct({ accountId: Schema.String, ...UserProfile }),
     SchemaTransformation.transform({
@@ -212,19 +210,16 @@ export function siteOrigin(site: string): string | null {
     : url.origin;
 }
 
-const LOOPBACK = new Set(["localhost", "127.0.0.1", "[::1]"]);
-
 /**
- * A Data Center server as requests go to it: https, or http on this machine only, since the token
- * rides on every request. The host's own port and context path (`https://example.com/jira`) stay;
- * credentials, query, fragment and a trailing slash do not.
+ * A Jira Server or Data Center URL as requests go to it: http or https with the host's own port
+ * and context path (`https://example.com/jira`), no credentials, query or fragment, no trailing
+ * slash.
  */
 export function serverOrigin(server: string): string | null {
   const url = URL.parse(server.trim());
   if (
     url === null ||
-    (url.protocol !== "https:" &&
-      !(url.protocol === "http:" && LOOPBACK.has(url.hostname.toLowerCase()))) ||
+    (url.protocol !== "https:" && url.protocol !== "http:") ||
     url.username !== "" ||
     url.password !== ""
   ) {
@@ -243,7 +238,7 @@ const toSite = (operation: string, credential: IssueTrackerCredential) => {
         fail(
           operation,
           "unauthenticated",
-          "Enter the Data Center server as https://jira.example.com, or add the account email for Jira Cloud.",
+          "Enter the Jira Server or Data Center URL (http:// or https://), or add the account email for Jira Cloud.",
         ),
       );
     }
@@ -428,7 +423,7 @@ export const make = Effect.gen(function* () {
           operation,
           "failed",
           destination === null
-            ? "Jira redirected to an address T3 Code cannot connect to. Use the HTTPS server URL or fix the server redirect."
+            ? "Jira redirected to an address T3 Code cannot connect to. Use the server URL or fix the server redirect."
             : `Jira moved to ${destination}. Connect with that address as the server URL.`,
         );
       }
