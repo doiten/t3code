@@ -1,8 +1,13 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import { HttpClient, HttpClientResponse } from "effect/http";
+import * as TestClock from "effect/testing/TestClock";
 import type {
   IssueTrackerCredential,
   StandaloneIssueTrackerApi,
@@ -10,6 +15,7 @@ import type {
 import * as IssueTrackerHost from "@t3tools/source-control-core/server/IssueTrackerHost";
 
 import * as JiraApi from "./JiraApi.ts";
+import { ENRICHMENT_END, ENRICHMENT_START } from "./JiraEnrichment.ts";
 import * as JiraIssueTracker from "./JiraIssueTracker.ts";
 
 const SERVER = "https://jira.corp/jira";
@@ -42,6 +48,8 @@ interface Seen {
   readonly origin: string;
   readonly query: URLSearchParams;
   readonly authorization: string | undefined;
+  readonly accept: string | undefined;
+  readonly redirect: RequestRedirect | undefined;
   readonly body: Record<string, unknown> | null;
 }
 
@@ -55,7 +63,7 @@ function fakeDataCenter(
   const requests: Seen[] = [];
   const http = Layer.succeed(
     HttpClient.HttpClient,
-    HttpClient.make((request) =>
+    HttpClient.make((request, _url, _signal, fiber) =>
       Effect.sync(() => {
         const url = new URL(request.url);
         for (const [key, value] of request.urlParams.params) {
@@ -64,9 +72,11 @@ function fakeDataCenter(
         const body = request.body;
         const seen: Seen = {
           route: `${request.method} ${url.pathname.replace(/^.*?\/rest\/api\/2/, "") || url.pathname}`,
-          origin: `${url.origin}${url.pathname.split("/rest/api/")[0]}`,
+          origin: `${url.origin}${url.pathname.split(/\/(?:rest\/api|api\/jira\/issues)\//u)[0]}`,
           query: url.searchParams,
           authorization: request.headers.authorization,
+          accept: request.headers.accept,
+          redirect: Context.getOrUndefined(fiber.context, FetchHttpClient.RequestInit)?.redirect,
           body: body._tag === "Uint8Array" ? JSON.parse(new TextDecoder().decode(body.body)) : null,
         };
         requests.push(seen);
@@ -742,6 +752,224 @@ describe("JiraIssueTracker on Data Center", () => {
       expect(requests.at(-1)?.query.get("username")).toBe("jordan");
     }),
   );
+
+  describe("local Jira configuration", () => {
+    const detailReads = {
+      "GET /issue/PROJ-10": () => issue("PROJ-10"),
+      "GET /issue/PROJ-10/comment": () => ({ total: 0, comments: [] }),
+    };
+    const bridgeRoute = "GET /api/jira/issues/PROJ-10";
+    const bridge = "http://127.0.0.1:17637";
+    const backup = "http://localhost:3000";
+    const prd = "https://docs.example.test/prd";
+    const fromEnv = (env: Record<string, string>) =>
+      Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })));
+
+    it.effect("tries the next loopback bridge and renders its data without sending Jira auth", () =>
+      Effect.gen(function* () {
+        const { tracker, requests } = fakeDataCenter({
+          ...detailReads,
+          "GET /issue/PROJ-10": () =>
+            issue("PROJ-10", {
+              description: `h2. Why\nIt is *broken*.\n\n${ENRICHMENT_START}\nStale data\n${ENRICHMENT_END}`,
+            }),
+          [bridgeRoute]: ({ origin }) =>
+            origin === bridge
+              ? Response.redirect("https://elsewhere.example.test", 302)
+              : {
+                  key: "proj-10",
+                  jiraUrl: `${SERVER}/browse/PROJ-10`,
+                  priority: "High",
+                  prdLink: prd,
+                  parentIssue: {
+                    key: "PROJ-9",
+                    jiraUrl: `${SERVER}/browse/PROJ-9?view=parent`,
+                    type: "Epic",
+                    status: "Open",
+                    summary: "Release plan",
+                  },
+                  estimate: { workloadDays: 3, plannedFinishDate: "2026-12-09" },
+                  displayFields: {
+                    Area: " Search | Indexing\nPipeline ",
+                    Duplicate: prd,
+                    Count: 5,
+                  },
+                  subtasks: [
+                    {
+                      key: "PROJ-11",
+                      jiraUrl: "https://elsewhere.example.test/browse/PROJ-11",
+                      status: "Ready",
+                      assignee: { displayName: "Review Team" },
+                      summary: "Review plan",
+                    },
+                    { key: "PROJ-12", assignee: { name: "review" } },
+                  ],
+                },
+        });
+        const api = yield* tracker.pipe(
+          fromEnv({ T3CODE_JIRA_ENRICHMENT_URL: `${bridge}///,${bridge},${backup}` }),
+        );
+        const detail = yield* api.getIssue({ ...target, key: "PROJ-10" });
+        expect(detail.body).toBe(
+          [
+            "## Why\nIt is **broken**.",
+            ENRICHMENT_START,
+            "---",
+            [
+              "| Field | Value |",
+              "| --- | --- |",
+              "| Priority | High |",
+              `| PRD | [Open PRD](${prd}) |`,
+              `| Parent | [PROJ-9](${SERVER}/browse/PROJ-9?view=parent) · Epic · Open - Release plan |`,
+              "| Estimate | 3d · Due 2026-12-09 |",
+              "| Area | Search \\| Indexing Pipeline |",
+            ].join("\n"),
+            "**Subtasks (2)**",
+            [
+              `- [PROJ-11](${SERVER}/browse/PROJ-11) · \`Ready\` · Review Team - Review plan`,
+              `- [PROJ-12](${SERVER}/browse/PROJ-12) · review`,
+            ].join("\n"),
+            ENRICHMENT_END,
+          ].join("\n\n"),
+        );
+        expect(
+          requests
+            .filter((request) => request.route === bridgeRoute)
+            .map(({ origin, query, authorization, accept, redirect }) => ({
+              origin,
+              query: query.toString(),
+              authorization,
+              accept,
+              redirect,
+            })),
+        ).toEqual(
+          [bridge, backup].map((origin) => ({
+            origin,
+            query: "trackView=0",
+            authorization: undefined,
+            accept: "application/json",
+            redirect: "manual",
+          })),
+        );
+      }),
+    );
+
+    it.effect("ignores untrusted bridge URLs and responses for other Jira sites or issues", () =>
+      Effect.gen(function* () {
+        const ipv6Bridge = "http://[::1]:17637";
+        const { tracker, requests } = fakeDataCenter({
+          ...detailReads,
+          [bridgeRoute]: ({ origin }) => ({
+            key: origin === ipv6Bridge ? "PROJ-99" : "PROJ-10",
+            jiraUrl:
+              origin === bridge
+                ? `${SERVER}-other/browse/PROJ-10`
+                : origin === backup
+                  ? "https://elsewhere.example.test/jira/browse/PROJ-10"
+                  : `${SERVER}/browse/PROJ-99`,
+            priority: "High",
+          }),
+        });
+        const api = yield* tracker.pipe(
+          fromEnv({
+            T3CODE_JIRA_ENRICHMENT_URL: [
+              "https://bridge.example.test",
+              `${bridge}?ignored=true`,
+              `${bridge}#`,
+              "http://user:password@localhost:17637",
+              bridge,
+              backup,
+              ipv6Bridge,
+            ].join(","),
+          }),
+        );
+        const detail = yield* api.getIssue({ ...target, key: "PROJ-10" });
+        expect(detail.body).toBe("## Why\nIt is **broken**.");
+        expect(
+          requests.filter(({ route }) => route === bridgeRoute).map(({ origin }) => origin),
+        ).toEqual([bridge, backup, ipv6Bridge]);
+      }),
+    );
+
+    it.effect("reads the Jira description when bridge JSON is invalid or times out", () =>
+      Effect.gen(function* () {
+        const readingBody = yield* Deferred.make<ReadableStreamDefaultController<Uint8Array>>();
+        const stalled = new ReadableStream<Uint8Array>(
+          {
+            pull: (controller) => {
+              Deferred.doneUnsafe(readingBody, Effect.succeed(controller));
+            },
+          },
+          { highWaterMark: 0 },
+        );
+        const { tracker } = fakeDataCenter({
+          ...detailReads,
+          [bridgeRoute]: ({ origin }) =>
+            origin === bridge ? new Response("Not JSON", { status: 200 }) : new Response(stalled),
+        });
+        const api = yield* tracker.pipe(
+          fromEnv({ T3CODE_JIRA_ENRICHMENT_URL: `${bridge},${backup}` }),
+        );
+        const pending = yield* Effect.forkChild(api.getIssue({ ...target, key: "PROJ-10" }));
+        const controller = yield* Deferred.await(readingBody);
+        yield* TestClock.adjust(1_200);
+        const detail = yield* Fiber.join(pending);
+        controller.close();
+        expect(detail.body).toBe("## Why\nIt is **broken**.");
+      }),
+    );
+
+    it.effect("strips generated blocks before writing a Jira description", () =>
+      Effect.gen(function* () {
+        const { tracker, requests } = fakeDataCenter({
+          ...detailReads,
+          "PUT /issue/PROJ-10": () => undefined,
+        });
+        const api = yield* tracker;
+        const block = `${ENRICHMENT_START}\n\n---\n\n| Priority | High |\n\n${ENRICHMENT_END}`;
+        yield* api.update({
+          ...target,
+          key: "PROJ-10",
+          body: `## Updated\n\n${block}\n\nSome **text**.\n\n${block}\n\n`,
+        });
+        expect(requests.at(-1)?.body).toEqual({
+          fields: { description: "h2. Updated\n\nSome *text*." },
+        });
+      }),
+    );
+
+    it.effect("applies configured colors to native labels in lists, details, and candidates", () =>
+      Effect.gen(function* () {
+        const labels = ["Bug", "review", "unmapped", "invalid"];
+        const labeled = issue("PROJ-10", { labels });
+        const { tracker } = fakeDataCenter({
+          ...detailReads,
+          "GET /issue/PROJ-10": () => labeled,
+          "POST /search": () => ({ total: 1, issues: [labeled] }),
+          "GET /jql/autocompletedata/suggestions": () => ({
+            results: labels.map((value) => ({ value })),
+          }),
+          "GET /user/assignable/search": () => [],
+        });
+        const api = yield* tracker.pipe(
+          fromEnv({
+            T3CODE_JIRA_LABEL_COLORS: " bug = #A1B2C3, REVIEW=FF7518, invalid=abc, absent=Fedcba",
+          }),
+        );
+        const expected = [
+          { name: "Bug", color: "a1b2c3" },
+          { name: "review", color: "ff7518" },
+          { name: "unmapped", color: null },
+          { name: "invalid", color: null },
+        ];
+        expect((yield* api.listIssues(listInput)).items[0]?.labels).toEqual(expected);
+        expect((yield* api.getIssue({ ...target, key: "PROJ-10" })).labels).toEqual(expected);
+        expect((yield* api.listCandidates(target)).labels).toEqual(
+          expected.map((label) => ({ ...label, description: null })),
+        );
+      }),
+    );
+  });
 
   describe("refusals", () => {
     const read = (answer: Answer) =>

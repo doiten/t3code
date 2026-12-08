@@ -24,6 +24,7 @@ import * as IssueTrackerHost from "@t3tools/source-control-core/server/IssueTrac
 
 export const KIND = IssueTrackerKind.make("jira");
 const REQUEST_TIMEOUT = "30 seconds";
+const LOOPBACK_REQUEST_TIMEOUT = Duration.millis(1_200);
 const AVATAR_REQUEST_TIMEOUT = Duration.seconds(5);
 const AVATAR_CACHE_CAPACITY = 256;
 const AVATAR_CACHE_TTL = Duration.minutes(30);
@@ -251,6 +252,17 @@ export function serverOrigin(server: string): string | null {
   return `${url.origin}${url.pathname.replace(/\/+$/u, "")}`;
 }
 
+export function parseLoopbackHttpUrl(raw: string): URL | null {
+  const url = URL.parse(raw);
+  return url !== null &&
+    (url.protocol === "http:" || url.protocol === "https:") &&
+    ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) &&
+    url.username === "" &&
+    url.password === ""
+    ? url
+    : null;
+}
+
 /** Blank or `-` (for older clients that require a non-empty field) selects Jira Server / Data Center. */
 const cloudEmail = (credential: IssueTrackerCredential) => {
   const trimmed = credential.fields["email"]?.trim() ?? "";
@@ -326,10 +338,16 @@ const isGravatarHost = (hostname: string) => {
   return lower === "gravatar.com" || lower.endsWith(".gravatar.com");
 };
 
-function isSameServerUrl(origin: string, rawUrl: string): boolean {
+export function isSameServerUrl(origin: string, rawUrl: string): boolean {
   const base = URL.parse(origin);
   const target = URL.parse(rawUrl);
-  if (base === null || target === null || base.origin !== target.origin) return false;
+  if (
+    base === null ||
+    target === null ||
+    base.protocol !== target.protocol ||
+    base.origin !== target.origin
+  )
+    return false;
   const prefix = base.pathname.replace(/\/+$/u, "");
   return (
     prefix.length === 0 || target.pathname === prefix || target.pathname.startsWith(`${prefix}/`)
@@ -367,6 +385,7 @@ export class JiraApi extends Context.Service<
     >;
     /** With the description, the transitions the account may make, and the change history. */
     readonly getIssue: (key: string) => Effect.Effect<JiraIssue, IssueTrackerError>;
+    readonly fetchLoopbackJson: (url: string) => Effect.Effect<unknown | null>;
     /** Newest first, `startAt` counting from the newest. */
     readonly getComments: (input: {
       readonly key: string;
@@ -968,6 +987,20 @@ export const make = Effect.gen(function* () {
         }),
     });
 
+  const fetchLoopbackJson = Effect.fn("JiraApi.fetchLoopbackJson")(
+    function* (url: string) {
+      const target = parseLoopbackHttpUrl(url);
+      if (target === null) return null;
+      const request = HttpClientRequest.get(target.href).pipe(HttpClientRequest.acceptJson);
+      const response = yield* httpClient.execute(request);
+      return response.status === 200 ? yield* response.json : null;
+    },
+    Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT),
+    Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+    Effect.timeout(LOOPBACK_REQUEST_TIMEOUT),
+    Effect.orElseSucceed(() => null),
+  );
+
   const fetchServerAvatar = Effect.fn("JiraApi.fetchServerAvatar")(function* (
     expectedOrigin: string,
     url: string,
@@ -1049,6 +1082,7 @@ export const make = Effect.gen(function* () {
     projects,
     search,
     getIssue,
+    fetchLoopbackJson,
     getComments,
     permissions,
     issueTypes,

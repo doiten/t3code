@@ -28,6 +28,14 @@ import type {
 
 import { adfToMarkdown, hasUnwritableContent, markdownToAdf } from "./adf.ts";
 import * as JiraApi from "./JiraApi.ts";
+import {
+  appendEnrichmentMarkdown,
+  fetchIssueEnrichment,
+  formatEnrichmentMarkdown,
+  parseEnrichmentOrigins,
+  parseLabelColors,
+  stripEnrichmentMarkdown,
+} from "./JiraEnrichment.ts";
 import { hasUnwritableWiki, markdownToWiki, wikiToMarkdown } from "./wikiMarkup.ts";
 
 const DESCRIPTOR: StandaloneIssueTrackerDescriptor = {
@@ -186,14 +194,20 @@ function toActor(user: JiraApi.JiraUser, avatars?: AvatarMap): IssueActor {
 const actorOf = (user: JiraApi.JiraUser | null | undefined, avatars?: AvatarMap) =>
   user == null ? null : toActor(user, avatars);
 
+const toLabel = (name: string, colors: ReadonlyMap<string, string>) => ({
+  name,
+  color: colors.get(name.trim().toLowerCase()) ?? null,
+});
+
 function toSummary(
   issue: JiraApi.JiraIssue,
   origin: string,
   options: {
+    readonly labelColors: ReadonlyMap<string, string>;
     readonly commentCount?: number;
     readonly avatars?: AvatarMap;
     readonly displayTypePrefix?: boolean;
-  } = {},
+  },
 ): TrackerIssueSummary {
   const { fields } = issue;
   const type = toIssueType(fields.issuetype);
@@ -215,7 +229,7 @@ function toSummary(
     closedAt:
       isClosed(fields.status) && fields.resolutiondate != null ? iso(fields.resolutiondate) : null,
     assignees: fields.assignee == null ? [] : [toActor(fields.assignee, options.avatars)],
-    labels: (fields.labels ?? []).map((name) => ({ name, color: null })),
+    labels: (fields.labels ?? []).map((name) => toLabel(name, options.labelColors)),
     commentCount: options.commentCount ?? 0,
   };
 }
@@ -320,6 +334,8 @@ const JiraQueryConfig = Config.all({
   displayTypePrefix: Config.Boolean("T3CODE_JIRA_DISPLAY_TYPE_PREFIX").pipe(
     Config.withDefault(false),
   ),
+  enrichmentUrl: Config.String("T3CODE_JIRA_ENRICHMENT_URL").pipe(Config.withDefault("")),
+  labelColors: Config.String("T3CODE_JIRA_LABEL_COLORS").pipe(Config.withDefault("")),
 });
 
 /** Normalizes comma-separated custom user fields (`cf[10001]` or `customfield_10001`) for JQL. */
@@ -384,6 +400,8 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
     const extraAssigneeFields = parseExtraAssigneeFields(queryConfig.extraAssigneeFields);
     const excludeStatuses = parseStatusList(queryConfig.excludeStatuses);
     const displayTypePrefix = queryConfig.displayTypePrefix;
+    const enrichmentOrigins = parseEnrichmentOrigins(queryConfig.enrichmentUrl);
+    const labelColors = parseLabelColors(queryConfig.labelColors);
     const resolveUserAvatars = (users: ReadonlyArray<JiraApi.JiraUser | null | undefined>) =>
       jira.resolveAvatars(
         users.flatMap((user) => {
@@ -563,6 +581,7 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
         return {
           items: page.issues.map((issue) =>
             toSummary(issue, origin, {
+              labelColors,
               avatars,
               displayTypePrefix: deployment === "datacenter" && displayTypePrefix,
             }),
@@ -574,9 +593,19 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
       getIssue: Effect.fn("JiraIssueTracker.getIssue")(function* (input) {
         const key = yield* requireKey("getIssue", input.key);
         const text = yield* dialect;
-        const [origin, issue, page, allowed, me] = yield* Effect.all(
+        const [{ origin, enrichment }, issue, page, allowed, me] = yield* Effect.all(
           [
-            jira.origin,
+            Effect.gen(function* () {
+              const origin = yield* jira.origin;
+              const enrichment =
+                text.deployment === "datacenter" && enrichmentOrigins.length > 0
+                  ? yield* fetchIssueEnrichment(jira.fetchLoopbackJson, enrichmentOrigins, {
+                      issueKey: key,
+                      jiraOrigin: origin,
+                    })
+                  : null;
+              return { origin, enrichment };
+            }),
             jira.getIssue(key),
             jira.getComments({ key, startAt: 0, limit: COMMENTS_PAGE }),
             jira
@@ -599,13 +628,17 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
           ...histories.map((entry) => entry.author),
         ]);
         const summary = toSummary(issue, origin, {
+          labelColors,
           commentCount: page.total,
           avatars,
           displayTypePrefix: text.deployment === "datacenter" && displayTypePrefix,
         });
         return {
           ...summary,
-          body: text.toMarkdown(issue.fields.description),
+          body: appendEnrichmentMarkdown(
+            text.toMarkdown(issue.fields.description),
+            enrichment === null ? null : formatEnrichmentMarkdown(enrichment, origin),
+          ),
           viewer: me === null ? null : toActor(me).login,
           viewerPermissions:
             allowed === null
@@ -720,7 +753,9 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
             : input.title;
         yield* jira.updateIssue(key, {
           ...(summary === undefined ? {} : { summary }),
-          ...(input.body === undefined ? {} : { description: text.fromMarkdown(input.body) }),
+          ...(input.body === undefined
+            ? {}
+            : { description: text.fromMarkdown(stripEnrichmentMarkdown(input.body)) }),
           ...(input.labels === undefined
             ? {}
             : { labels: yield* labelNames("update", input.labels) }),
@@ -800,7 +835,7 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
         const avatars = yield* resolveUserAvatars(people.users);
         return {
           labels: labels.names.flatMap((name) =>
-            name.trim() ? [{ name, color: null, description: null }] : [],
+            name.trim() ? [{ ...toLabel(name, labelColors), description: null }] : [],
           ),
           assignees: people.users.map((user) => ({
             ...toActor(user, avatars),
