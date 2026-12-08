@@ -92,9 +92,12 @@ export const RemoteImage = memo(function RemoteImage(props: {
   readonly size: number;
   readonly cornerRadius?: number;
 }) {
+  const image = isInlineSvgDataUrl(props.url)
+    ? svgImageLoaderFor(props.url, Math.max(props.size * 3, 48))
+    : imageLoaderFor(props.url);
   return (
     <Image
-      image={imageLoaderFor(props.url)}
+      image={image}
       resizeMode="cover"
       layout={imageLayout(props.size)}
       style={imageStyle(props.cornerRadius ?? props.size / 2)}

@@ -1,6 +1,16 @@
-import type { IssueState, IssueTrackerKind } from "@t3tools/contracts";
+import type { IssueKind, IssueState, IssueTrackerKind, IssueType } from "@t3tools/contracts";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
-import { CircleCheckIcon, CircleDotIcon, CircleSlashIcon, TicketIcon } from "lucide-react";
+import {
+  BookmarkIcon,
+  BugIcon,
+  CircleCheckIcon,
+  CircleDotIcon,
+  CircleSlashIcon,
+  CornerDownRightIcon,
+  SquareCheckIcon,
+  TicketIcon,
+  ZapIcon,
+} from "lucide-react";
 
 import { cn } from "~/lib/utils";
 import { JiraIcon, LinearIcon, type Icon } from "~/components/Icons";
@@ -25,36 +35,53 @@ export function issueTrackerPresentation(tracker: IssueTrackerKind | string) {
   return STANDALONE_TRACKERS[tracker] ?? { providerName: tracker, Icon: TicketIcon };
 }
 
+const ISSUE_KIND_ICON: Readonly<Record<IssueKind, typeof CircleDotIcon>> = {
+  task: SquareCheckIcon,
+  subtask: CornerDownRightIcon,
+  story: BookmarkIcon,
+  bug: BugIcon,
+  epic: ZapIcon,
+};
+
 /**
  * Open and completed borrow the ink the pull-request states use for open and merged, so green
  * and violet mean the same thing on both pages; closed any other way than completed wears a
  * draft's grey, because work that stopped must not look like work that finished. The tracker's own state name is the label,
  * so a workflow tracker's "In Review" reads as itself.
  */
-export function issueStatePresentation(state: IssueState) {
+export function issueStatePresentation(state: IssueState, type?: IssueType) {
+  const label = type ? `${type.name} · ${state.name}` : state.name;
   if (state.category === "open") {
     return {
       ...PULL_REQUEST_STATE_PRESENTATION.open,
-      label: state.name,
-      Icon: CircleDotIcon,
+      label,
+      Icon: type?.kind ? ISSUE_KIND_ICON[type.kind] : CircleDotIcon,
     };
   }
   if (state.closeReason !== undefined && state.closeReason !== "completed") {
     return {
       ...PULL_REQUEST_STATE_PRESENTATION.draft,
-      label: state.name,
+      label,
       Icon: CircleSlashIcon,
     };
   }
   return {
     ...PULL_REQUEST_STATE_PRESENTATION.merged,
-    label: state.name,
+    label,
     Icon: CircleCheckIcon,
   };
 }
 
-export function IssueStateGlyph({ state, className }: { state: IssueState; className?: string }) {
-  const presentation = issueStatePresentation(state);
+export function IssueStateGlyph({
+  state,
+  type,
+  className,
+}: {
+  state: IssueState;
+  type?: IssueType | undefined;
+  className?: string;
+}) {
+  const presentation = issueStatePresentation(state, type);
   return (
     <Tooltip>
       {/* The list row is itself a button, so the trigger stays a span. */}

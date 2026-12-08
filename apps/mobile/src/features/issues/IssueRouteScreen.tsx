@@ -161,12 +161,21 @@ function IssueIdentity(props: {
   const canAssign = access?.assignees === true;
   return (
     <View className="gap-3">
-      <IssueStateControl
-        state={issue.state}
-        states={access?.states ?? []}
-        busy={props.busy}
-        onMove={props.onMove}
-      />
+      <View className="flex-row flex-wrap items-center gap-2">
+        <IssueStateControl
+          state={issue.state}
+          states={access?.states ?? []}
+          busy={props.busy}
+          onMove={props.onMove}
+        />
+        {issue.type ? (
+          <View className="rounded-2xl bg-grouped-card px-2.5 py-0.5">
+            <Text textRole="caption" className="text-foreground-muted" numberOfLines={1}>
+              {issue.type.name}
+            </Text>
+          </View>
+        ) : null}
+      </View>
       <Text selectable className="text-xl font-t3-bold leading-7">
         {issue.title}
       </Text>

@@ -706,6 +706,11 @@ export function IssueDetailPanel({
               {detail.displayKey}
               <ExternalLinkIcon aria-hidden className="size-2.5" />
             </InlineButton>
+            {detail.type ? (
+              <Badge size="sm" variant="outline">
+                {detail.type.name}
+              </Badge>
+            ) : null}
             <span className="flex-1" />
             {stateControl}
             <IssueThreadLinks
