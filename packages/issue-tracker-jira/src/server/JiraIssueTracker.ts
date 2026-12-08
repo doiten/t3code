@@ -14,7 +14,9 @@ import {
   type IssueComment,
   type IssueEvent,
   type IssueInvolvement,
+  type IssueKind,
   type IssueState,
+  type IssueType,
   type IssueViewerPermissions,
   type StandaloneIssueTrackerDescriptor,
 } from "@t3tools/contracts";
@@ -142,42 +144,75 @@ const toState = (status: JiraApi.JiraStatus): IssueState => ({
   name: status.name,
 });
 
+function issueKindOf(type: JiraApi.JiraIssueType): IssueKind {
+  if (type.subtask === true) return "subtask";
+  const lower = type.name.trim().toLowerCase();
+  if (/sub[\s-]?task|子任务/u.test(lower)) return "subtask";
+  if (/\b(?:bug|defect|incident|fault)\b|缺陷|故障|线上问题/u.test(lower)) return "bug";
+  if (/\bepic\b|史诗/u.test(lower)) return "epic";
+  if (/\b(?:story|feature|requirement)\b|故事|需求/u.test(lower)) return "story";
+  return "task";
+}
+
+function toIssueType(type: JiraApi.JiraIssueType | null | undefined): IssueType | undefined {
+  const name = type?.name.trim();
+  if (!name) return undefined;
+  return { name, kind: issueKindOf(type!) };
+}
+
+type AvatarMap = ReadonlyMap<string, string | null>;
+
+const rawAvatarUrl = (user: JiraApi.JiraUser | null | undefined): string | null =>
+  user?.avatarUrls?.["48x48"] ?? user?.avatarUrls?.["32x32"] ?? null;
+
 /**
  * The login is the display name, which is all Jira Cloud shows of a person; the account id that
  * filters and writes need is looked up from it inside this adapter.
  */
-function toActor(user: JiraApi.JiraUser): IssueActor {
+function toActor(user: JiraApi.JiraUser, avatars?: AvatarMap): IssueActor {
+  const raw = rawAvatarUrl(user);
+  const avatarUrl = raw === null ? null : avatars?.has(raw) ? (avatars.get(raw) ?? null) : raw;
   return {
     ...(user.accountType === "app" ? { isBot: true } : {}),
     login: user.displayName?.trim() || user.accountId,
     name: user.displayName ?? null,
-    avatarUrl: user.avatarUrls?.["48x48"] ?? null,
+    avatarUrl,
   };
 }
 
-const actorOf = (user: JiraApi.JiraUser | null | undefined) =>
-  user == null ? null : toActor(user);
+const actorOf = (user: JiraApi.JiraUser | null | undefined, avatars?: AvatarMap) =>
+  user == null ? null : toActor(user, avatars);
 
 function toSummary(
   issue: JiraApi.JiraIssue,
   origin: string,
-  commentCount = 0,
+  options: {
+    readonly commentCount?: number;
+    readonly avatars?: AvatarMap;
+    readonly displayTypePrefix?: boolean;
+  } = {},
 ): TrackerIssueSummary {
   const { fields } = issue;
+  const type = toIssueType(fields.issuetype);
+  const displayKey =
+    options.displayTypePrefix === true && type !== undefined
+      ? `${issue.key} [${type.kind === "subtask" ? "↳" : ""}${type.name}]`
+      : issue.key;
   return {
     key: issue.key,
-    displayKey: issue.key,
+    displayKey,
     title: fields.summary,
     url: `${origin}/browse/${issue.key}`,
-    author: actorOf(fields.reporter),
+    author: actorOf(fields.reporter, options.avatars),
     state: toState(fields.status),
+    ...(type === undefined ? {} : { type }),
     createdAt: iso(fields.created),
     updatedAt: iso(fields.updated),
     closedAt:
       isClosed(fields.status) && fields.resolutiondate != null ? iso(fields.resolutiondate) : null,
-    assignees: fields.assignee == null ? [] : [toActor(fields.assignee)],
+    assignees: fields.assignee == null ? [] : [toActor(fields.assignee, options.avatars)],
     labels: (fields.labels ?? []).map((name) => ({ name, color: null })),
-    commentCount,
+    commentCount: options.commentCount ?? 0,
   };
 }
 
@@ -198,10 +233,15 @@ function toStates(issue: JiraApi.JiraIssue): IssueState[] {
   return [...byName.values()].toSorted((a, b) => rank(a) - rank(b)).map(toState);
 }
 
-function toComment(comment: JiraApi.JiraComment, issueUrl: string, dialect: Dialect): IssueComment {
+function toComment(
+  comment: JiraApi.JiraComment,
+  issueUrl: string,
+  dialect: Dialect,
+  avatars?: AvatarMap,
+): IssueComment {
   return {
     id: comment.id,
-    author: actorOf(comment.author),
+    author: actorOf(comment.author, avatars),
     body: dialect.toMarkdown(comment.body),
     createdAt: iso(comment.created),
     url: `${issueUrl}?focusedCommentId=${comment.id}`,
@@ -213,14 +253,17 @@ const words = (value: string | null | undefined) =>
   (value ?? "").split(/\s+/u).filter((word) => word.length > 0);
 
 /** Jira records a resolution beside the status change that closes or reopens an issue. */
-function toEvents(histories: ReadonlyArray<JiraApi.JiraHistory>): IssueEvent[] {
+function toEvents(
+  histories: ReadonlyArray<JiraApi.JiraHistory>,
+  avatars?: AvatarMap,
+): IssueEvent[] {
   const events: IssueEvent[] = [];
   for (const entry of histories) {
     const add = (kind: IssueEvent["kind"], detail: string | null, suffix: string) =>
       events.push({
         id: `${entry.id}:${suffix}`,
         kind,
-        actor: actorOf(entry.author),
+        actor: actorOf(entry.author, avatars),
         createdAt: iso(entry.created),
         detail: detail?.trim() || null,
       });
@@ -270,6 +313,9 @@ const JiraQueryConfig = Config.all({
     Config.withDefault(""),
   ),
   excludeStatuses: Config.String("T3CODE_JIRA_EXCLUDE_STATUSES").pipe(Config.withDefault("")),
+  displayTypePrefix: Config.Boolean("T3CODE_JIRA_DISPLAY_TYPE_PREFIX").pipe(
+    Config.withDefault(false),
+  ),
 });
 
 /** Normalizes comma-separated custom user fields (`cf[10001]` or `customfield_10001`) for JQL. */
@@ -333,6 +379,14 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
     const queryConfig = yield* JiraQueryConfig.pipe(Effect.orDie);
     const extraAssigneeFields = parseExtraAssigneeFields(queryConfig.extraAssigneeFields);
     const excludeStatuses = parseStatusList(queryConfig.excludeStatuses);
+    const displayTypePrefix = queryConfig.displayTypePrefix;
+    const resolveUserAvatars = (users: ReadonlyArray<JiraApi.JiraUser | null | undefined>) =>
+      jira.resolveAvatars(
+        users.flatMap((user) => {
+          const url = rawAvatarUrl(user);
+          return url === null ? [] : [url];
+        }),
+      );
     const dialect = jira.deployment.pipe(
       Effect.map((deployment) => (deployment === "cloud" ? CLOUD : DATA_CENTER)),
     );
@@ -499,8 +553,16 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
             () => run(false),
           ),
         );
+        const avatars = yield* resolveUserAvatars(
+          page.issues.flatMap((issue) => [issue.fields.reporter, issue.fields.assignee]),
+        );
         return {
-          items: page.issues.map((issue) => toSummary(issue, origin)),
+          items: page.issues.map((issue) =>
+            toSummary(issue, origin, {
+              avatars,
+              displayTypePrefix: deployment === "datacenter" && displayTypePrefix,
+            }),
+          ),
           nextCursor: page.nextPageToken,
         };
       }),
@@ -525,7 +587,18 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
           ],
           { concurrency: 5 },
         );
-        const summary = toSummary(issue, origin, page.total);
+        const histories = issue.changelog?.histories ?? [];
+        const avatars = yield* resolveUserAvatars([
+          issue.fields.reporter,
+          issue.fields.assignee,
+          ...page.comments.map((comment) => comment.author),
+          ...histories.map((entry) => entry.author),
+        ]);
+        const summary = toSummary(issue, origin, {
+          commentCount: page.total,
+          avatars,
+          displayTypePrefix: text.deployment === "datacenter" && displayTypePrefix,
+        });
         return {
           ...summary,
           body: text.toMarkdown(issue.fields.description),
@@ -541,12 +614,12 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
                   assignees: allowed["ASSIGN_ISSUES"] === true,
                 },
           states: toStates(issue),
-          comments: page.comments.map((comment) => toComment(comment, summary.url, text)),
+          comments: page.comments.map((comment) => toComment(comment, summary.url, text, avatars)),
           ...(issue.fields.project?.projectTypeKey === "service_desk"
             ? { commentAudiences: true }
             : {}),
           commentsCursor: page.total > page.comments.length ? String(page.comments.length) : null,
-          events: toEvents(issue.changelog?.histories ?? []),
+          events: toEvents(histories, avatars),
           linkedPullRequests: [],
         };
       }),
@@ -559,10 +632,11 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
           jira.getComments({ key, startAt, limit: COMMENTS_PAGE }),
           dialect,
         ]);
+        const avatars = yield* resolveUserAvatars(page.comments.map((comment) => comment.author));
         const read = startAt + page.comments.length;
         return {
           comments: page.comments.map((comment) =>
-            toComment(comment, `${origin}/browse/${key}`, text),
+            toComment(comment, `${origin}/browse/${key}`, text, avatars),
           ),
           nextCursor: page.comments.length > 0 && read < page.total ? String(read) : null,
         };
@@ -688,8 +762,8 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
         );
       }),
 
-      listCandidates: (input) =>
-        Effect.all(
+      listCandidates: Effect.fn("JiraIssueTracker.listCandidates")(function* (input) {
+        const [labels, people] = yield* Effect.all(
           [
             // A person search does not need the label catalogue.
             input.query === undefined
@@ -701,17 +775,21 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
             ),
           ],
           { concurrency: 2 },
-        ).pipe(
-          Effect.map(([labels, people]) => ({
-            labels: labels.names.flatMap((name) =>
-              name.trim() ? [{ name, color: null, description: null }] : [],
-            ),
-            assignees: people.users.map((user) => ({ ...toActor(user), id: user.accountId })),
-            // Jira filters each assignable page after reading it, so no page shows the list ended.
-            assigneeSearch: true,
-            truncated: labels.truncated || people.truncated,
+        );
+        const avatars = yield* resolveUserAvatars(people.users);
+        return {
+          labels: labels.names.flatMap((name) =>
+            name.trim() ? [{ name, color: null, description: null }] : [],
+          ),
+          assignees: people.users.map((user) => ({
+            ...toActor(user, avatars),
+            id: user.accountId,
           })),
-        ),
+          // Jira filters each assignable page after reading it, so no page shows the list ended.
+          assigneeSearch: true,
+          truncated: labels.truncated || people.truncated,
+        };
+      }),
     };
     return api;
   },

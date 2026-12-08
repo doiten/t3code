@@ -43,4 +43,19 @@ describe("issueStatus", () => {
       issueStatus({ category: "closed", name: "Not planned", closeReason: "not_planned" }).tone,
     ).toBe("muted");
   });
+
+  it("picks distinct icons for typed open issues while preserving closed icons", () => {
+    expect(
+      issueStatus({ category: "open", name: "In Progress" }, { name: "Sub-task", kind: "subtask" }),
+    ).toEqual({ label: "Sub-task · In Progress", icon: "flowchart", tone: "success" });
+    expect(issueStatus({ category: "open", name: "Open" }, { name: "Task", kind: "task" })).toEqual(
+      { label: "Task · Open", icon: "ticket", tone: "success" },
+    );
+    expect(
+      issueStatus(
+        { category: "closed", name: "Done", closeReason: "completed" },
+        { name: "Sub-task", kind: "subtask" },
+      ),
+    ).toEqual({ label: "Sub-task · Done", icon: "checkmark.circle", tone: "merged" });
+  });
 });

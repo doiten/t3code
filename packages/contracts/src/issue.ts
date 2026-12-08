@@ -63,6 +63,17 @@ export const IssueState = Schema.Struct({
 });
 export type IssueState = typeof IssueState.Type;
 
+/** Coarse work-item shape for trackers that distinguish tasks, subtasks, bugs, stories, and epics. */
+export const IssueKind = Schema.Literals(["task", "subtask", "bug", "story", "epic"]);
+export type IssueKind = typeof IssueKind.Type;
+
+export const IssueType = Schema.Struct({
+  /** The tracker's own type name ("Sub-task", "Task", "Bug", ...). */
+  name: TrimmedNonEmptyString,
+  kind: Schema.optional(IssueKind),
+});
+export type IssueType = typeof IssueType.Type;
+
 /** What a listing asks for: either category, or both. */
 export const IssueListState = Schema.Literals(["all", "open", "closed"]);
 export type IssueListState = typeof IssueListState.Type;
@@ -126,6 +137,8 @@ export const IssueSummary = Schema.Struct({
   url: TrimmedNonEmptyString,
   author: Schema.NullOr(IssueActor),
   state: IssueState,
+  /** Work-item type when the tracker distinguishes tasks, subtasks, bugs, stories, or epics. */
+  type: Schema.optional(IssueType),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
   closedAt: Schema.NullOr(IsoDateTime),

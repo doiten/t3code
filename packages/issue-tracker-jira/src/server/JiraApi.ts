@@ -2,10 +2,13 @@
  * Jira's REST API. An account email in the credential means Cloud (v3, basic auth); without one
  * it is Data Center (v2, bearer, no redirect followed) and answers are read into Cloud's shapes.
  */
+import * as Cache from "effect/Cache";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -21,6 +24,18 @@ import * as IssueTrackerHost from "@t3tools/source-control-core/server/IssueTrac
 
 export const KIND = IssueTrackerKind.make("jira");
 const REQUEST_TIMEOUT = "30 seconds";
+const AVATAR_REQUEST_TIMEOUT = Duration.seconds(5);
+const AVATAR_CACHE_CAPACITY = 256;
+const AVATAR_CACHE_TTL = Duration.minutes(30);
+const AVATAR_FAILURE_CACHE_TTL = Duration.minutes(2);
+const MAX_AVATAR_BYTES = 64 * 1024;
+const ALLOWED_AVATAR_MIME_TYPES = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/webp",
+  "image/gif",
+  "image/svg+xml",
+]);
 const PAGE = 100;
 /** Pages read of a list that only feeds a picker; past it the list is reported truncated. */
 const MAX_PAGES = 5;
@@ -61,6 +76,12 @@ const Status = Schema.Struct({
   statusCategory: Schema.optional(Schema.NullOr(Schema.Struct({ key: Schema.String }))),
 });
 export type JiraStatus = typeof Status.Type;
+
+const IssueType = Schema.Struct({
+  name: Schema.String,
+  subtask: Schema.optional(Schema.Boolean),
+});
+export type JiraIssueType = typeof IssueType.Type;
 
 const TransitionField = Schema.Struct({
   required: Schema.optional(Schema.Boolean),
@@ -115,6 +136,7 @@ const Issue = Schema.Struct({
   fields: Schema.Struct({
     summary: Schema.String,
     status: Status,
+    issuetype: Schema.optional(Schema.NullOr(IssueType)),
     project: Schema.optional(IssueProject),
     reporter: Schema.optional(Schema.NullOr(User)),
     assignee: Schema.optional(Schema.NullOr(User)),
@@ -142,6 +164,7 @@ export type JiraComment = typeof Comment.Type;
 const ISSUE_FIELDS = [
   "summary",
   "status",
+  "issuetype",
   "project",
   "reporter",
   "assignee",
@@ -298,6 +321,21 @@ const isSignInPage = (response: HttpClientResponse.HttpClientResponse, signed: b
   (signed && response.headers["x-ausername"] === "anonymous") ||
   (response.headers["content-type"] ?? "").toLowerCase().includes("text/html");
 
+const isGravatarHost = (hostname: string) => {
+  const lower = hostname.toLowerCase();
+  return lower === "gravatar.com" || lower.endsWith(".gravatar.com");
+};
+
+function isSameServerUrl(origin: string, rawUrl: string): boolean {
+  const base = URL.parse(origin);
+  const target = URL.parse(rawUrl);
+  if (base === null || target === null || base.origin !== target.origin) return false;
+  const prefix = base.pathname.replace(/\/+$/u, "");
+  return (
+    prefix.length === 0 || target.pathname === prefix || target.pathname.startsWith(`${prefix}/`)
+  );
+}
+
 type Query = Readonly<Record<string, string | number | undefined>>;
 
 export type AssignableTarget = { readonly project: string } | { readonly issueKey: string };
@@ -389,6 +427,13 @@ export class JiraApi extends Context.Service<
     readonly findUsers: (
       query: string,
     ) => Effect.Effect<ReadonlyArray<JiraUser>, IssueTrackerError>;
+    /**
+     * Turns Data Center avatar URLs into inline data URIs (fetched with the stored bearer token)
+     * and drops external Gravatar fallbacks so private or auth-gated avatars render cleanly.
+     */
+    readonly resolveAvatars: (
+      urls: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyMap<string, string | null>>;
   }
 >()("@t3tools/issue-tracker-jira/server/JiraApi") {}
 
@@ -923,6 +968,80 @@ export const make = Effect.gen(function* () {
         }),
     });
 
+  const fetchServerAvatar = Effect.fn("JiraApi.fetchServerAvatar")(function* (
+    expectedOrigin: string,
+    url: string,
+  ): Effect.fn.Return<string | null> {
+    const site = yield* storedSite("resolveAvatars").pipe(Effect.orElseSucceed(() => null));
+    if (
+      site === null ||
+      site.deployment !== "datacenter" ||
+      site.origin !== expectedOrigin ||
+      !isSameServerUrl(site.origin, url)
+    ) {
+      return null;
+    }
+    const request = HttpClientRequest.get(url).pipe(HttpClientRequest.bearerToken(site.token));
+    return yield* Effect.gen(function* () {
+      const response = yield* httpClient.execute(request).pipe(
+        Effect.provideService(FetchHttpClient.RequestInit, NO_REDIRECT),
+        Effect.provideService(HttpClient.TracerDisabledWhen, () => true),
+      );
+      if (response.status !== 200 || isSignInPage(response, true)) return null;
+      const mimeType =
+        response.headers["content-type"]?.split(";", 1)[0]?.trim().toLowerCase() ?? "";
+      if (!ALLOWED_AVATAR_MIME_TYPES.has(mimeType)) return null;
+      const declaredLength = Number(response.headers["content-length"]);
+      if (Number.isFinite(declaredLength) && declaredLength > MAX_AVATAR_BYTES) return null;
+      const bytes = yield* response.arrayBuffer;
+      if (bytes.byteLength === 0 || bytes.byteLength > MAX_AVATAR_BYTES) return null;
+      return `data:${mimeType};base64,${Buffer.from(bytes).toString("base64")}`;
+    }).pipe(
+      Effect.timeout(AVATAR_REQUEST_TIMEOUT),
+      Effect.orElseSucceed(() => null),
+    );
+  });
+
+  const avatarCache = yield* Cache.makeWith(
+    (entry: string) => {
+      const separator = entry.indexOf("\0");
+      return fetchServerAvatar(entry.slice(0, separator), entry.slice(separator + 1));
+    },
+    {
+      capacity: AVATAR_CACHE_CAPACITY,
+      timeToLive: (exit) =>
+        Exit.isSuccess(exit) && exit.value !== null ? AVATAR_CACHE_TTL : AVATAR_FAILURE_CACHE_TTL,
+    },
+  );
+
+  const resolveAvatars: JiraApi["Service"]["resolveAvatars"] = Effect.fn("JiraApi.resolveAvatars")(
+    function* (urls) {
+      const unique = [...new Set(urls.filter((url) => url.length > 0))];
+      if (unique.length === 0) return new Map<string, string | null>();
+      const site = yield* storedSite("resolveAvatars").pipe(Effect.orElseSucceed(() => null));
+      if (site === null || site.deployment !== "datacenter") {
+        return new Map(unique.map((url) => [url, url] as const));
+      }
+      const entries = yield* Effect.forEach(
+        unique,
+        (url): Effect.Effect<readonly [string, string | null]> => {
+          const parsed = URL.parse(url);
+          if (parsed === null || isGravatarHost(parsed.hostname)) {
+            return Effect.succeed([url, null] as const);
+          }
+          if (!isSameServerUrl(site.origin, url)) {
+            return Effect.succeed([url, url] as const);
+          }
+          return Cache.get(avatarCache, `${site.origin}\0${url}`).pipe(
+            Effect.map((resolved) => [url, resolved] as const),
+          );
+        },
+        { concurrency: 6 },
+      );
+      return new Map(entries);
+    },
+  );
+
   return JiraApi.of({
     origin: storedSite("origin").pipe(Effect.map((site) => site.origin)),
     deployment: storedSite("deployment").pipe(Effect.map((site) => site.deployment)),
@@ -941,6 +1060,7 @@ export const make = Effect.gen(function* () {
     labels,
     assignable,
     findUsers,
+    resolveAvatars,
   });
 });
 

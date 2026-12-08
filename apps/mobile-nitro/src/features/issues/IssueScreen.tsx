@@ -193,7 +193,19 @@ function Identity(props: Rows["identity"]) {
   const { nowMs } = props;
   return (
     <View layout={{ gap: 12, paddingBottom: 20 }}>
-      <StateControl state={detail.state} states={access?.states ?? []} busy={props.busy} />
+      <View layout={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+        <StateControl state={detail.state} states={access?.states ?? []} busy={props.busy} />
+        {detail.type ? (
+          <View
+            layout={{ paddingHorizontal: 8, paddingVertical: 2 }}
+            style={{ background: theme.groupedCard, cornerRadius: 999 }}
+          >
+            <Text fontSize={11} color={theme.secondary} numberOfLines={1} iosRenderer="label">
+              {detail.type.name}
+            </Text>
+          </View>
+        ) : null}
+      </View>
       <Text
         fontSize={20}
         fontWeight="bold"

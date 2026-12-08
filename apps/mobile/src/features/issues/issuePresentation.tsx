@@ -4,7 +4,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import type { IssueDetail, IssueLabel, IssueState } from "@t3tools/contracts";
+import type { IssueDetail, IssueKind, IssueLabel, IssueState, IssueType } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { msg, useMessages } from "gt-react-native";
 import { View } from "react-native";
@@ -18,19 +18,30 @@ import { pullRequestLabelColor } from "../pull-requests/pullRequestList";
 import { usePullRequestConnected } from "../pull-requests/usePullRequestConnected";
 import { issueTarget, type IssueParams } from "./issueParams";
 
+const ISSUE_KIND_ICON: Readonly<Record<IssueKind, AppSymbolName>> = {
+  task: "ticket",
+  subtask: "flowchart",
+  story: "doc.text",
+  bug: "exclamationmark.circle",
+  epic: "bolt.circle",
+};
+
 // Open and completed wear the pull request colors for open and merged; closed any other way
 // than completed is grey, because work that stopped must not look like work that finished.
-export function issueStatus(state: IssueState): {
+export function issueStatus(
+  state: IssueState,
+  type?: IssueType,
+): {
   readonly label: string;
   readonly icon: AppSymbolName;
   readonly tint: string;
   readonly text: string;
 } {
-  const label = state.name;
+  const label = type ? `${type.name} · ${state.name}` : state.name;
   if (state.category === "open")
     return {
       label,
-      icon: "git.issue",
+      icon: type?.kind ? ISSUE_KIND_ICON[type.kind] : "git.issue",
       tint: "accent-adaptive-emerald-600-400",
       text: "text-adaptive-emerald-600-400",
     };

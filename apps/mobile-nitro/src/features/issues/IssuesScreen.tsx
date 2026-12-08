@@ -97,7 +97,7 @@ function IssueRow(props: Rows["issue"]) {
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
   const splitRole = useSplitRole();
   const { entry } = props;
-  const status = issueStatus(entry.state);
+  const status = issueStatus(entry.state, entry.type);
   // A Linear key already names its team; a git host's number needs the repository.
   const keyNamesScope = entry.displayKey.startsWith(`${entry.scope}-`);
   return (

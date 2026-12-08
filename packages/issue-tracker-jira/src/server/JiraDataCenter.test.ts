@@ -382,6 +382,101 @@ describe("JiraIssueTracker on Data Center", () => {
       }),
   );
 
+  it.effect(
+    "maps issue types, optional displayKey type prefixes, and caches bearer-fetched avatars",
+    () =>
+      Effect.gen(function* () {
+        const pngBytes = new Uint8Array([137, 80, 78, 71]);
+        const svgText = "<svg xmlns='http://www.w3.org/2000/svg'/>";
+        let avatarFetches = 0;
+        const { tracker, requests } = fakeDataCenter({
+          "POST /search": () => ({
+            total: 2,
+            issues: [
+              issue("PROJ-1", {
+                issuetype: { name: "Story", subtask: false },
+                reporter: {
+                  ...user("julius", "Julius"),
+                  avatarUrls: {
+                    "48x48": "https://www.gravatar.com/avatar/abc?d=mm&s=48",
+                  },
+                },
+                assignee: {
+                  ...user("theo", "Theo"),
+                  avatarUrls: {
+                    "48x48": `${SERVER}/secure/useravatar?ownerId=theo&avatarId=101`,
+                  },
+                },
+              }),
+              issue("PROJ-2", {
+                issuetype: { name: "Sub-task", subtask: true },
+                reporter: {
+                  ...user("anton", "Anton"),
+                  avatarUrls: {
+                    "48x48": `${SERVER}/secure/useravatar?avatarId=102`,
+                  },
+                },
+                assignee: {
+                  ...user("anon", "Anon"),
+                  avatarUrls: {
+                    "48x48": `${SERVER}/secure/useravatar?ownerId=anon&avatarId=103`,
+                  },
+                },
+              }),
+            ],
+          }),
+          "GET /jira/secure/useravatar": ({ query, authorization }) => {
+            avatarFetches += 1;
+            expect(authorization).toBe("Bearer pat");
+            if (query.get("avatarId") === "101") {
+              return new Response(pngBytes, {
+                status: 200,
+                headers: { "content-type": "image/png; charset=UTF-8" },
+              });
+            }
+            if (query.get("avatarId") === "102") {
+              return new Response(svgText, {
+                status: 200,
+                headers: { "content-type": "image/svg+xml; charset=UTF-8" },
+              });
+            }
+            return new Response(pngBytes, {
+              status: 200,
+              headers: { "content-type": "image/png", "x-ausername": "anonymous" },
+            });
+          },
+        });
+        const api = yield* tracker.pipe(
+          Effect.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: { T3CODE_JIRA_DISPLAY_TYPE_PREFIX: "true" },
+              }),
+            ),
+          ),
+        );
+        const first = yield* api.listIssues(listInput);
+        expect(first.items.map((item) => [item.displayKey, item.type])).toEqual([
+          ["PROJ-1 [Story]", { name: "Story", kind: "story" }],
+          ["PROJ-2 [↳Sub-task]", { name: "Sub-task", kind: "subtask" }],
+        ]);
+        expect(first.items[0]?.author?.avatarUrl).toBeNull();
+        expect(first.items[0]?.assignees[0]?.avatarUrl).toBe(
+          `data:image/png;base64,${Buffer.from(pngBytes).toString("base64")}`,
+        );
+        expect(first.items[1]?.author?.avatarUrl).toBe(
+          `data:image/svg+xml;base64,${Buffer.from(svgText).toString("base64")}`,
+        );
+        expect(first.items[1]?.assignees[0]?.avatarUrl).toBeNull();
+        expect(avatarFetches).toBe(3);
+
+        // Repeat list hits the avatar cache without re-fetching images.
+        yield* api.listIssues(listInput);
+        expect(avatarFetches).toBe(3);
+        expect(requests.some((request) => request.origin.includes("gravatar"))).toBe(false);
+      }),
+  );
+
   it.effect("reads an issue in markdown with its moves, changelog and comments", () =>
     Effect.gen(function* () {
       const { tracker } = fakeDataCenter({
