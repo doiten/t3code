@@ -160,6 +160,9 @@ function toIssueType(type: JiraApi.JiraIssueType | null | undefined): IssueType 
   return { name, kind: issueKindOf(type!) };
 }
 
+const typeTitlePrefix = (type: IssueType | undefined): string | null =>
+  type === undefined ? null : `[${type.kind === "subtask" ? "↳" : ""}${type.name}] `;
+
 type AvatarMap = ReadonlyMap<string, string | null>;
 
 const rawAvatarUrl = (user: JiraApi.JiraUser | null | undefined): string | null =>
@@ -194,14 +197,15 @@ function toSummary(
 ): TrackerIssueSummary {
   const { fields } = issue;
   const type = toIssueType(fields.issuetype);
-  const displayKey =
-    options.displayTypePrefix === true && type !== undefined
-      ? `${issue.key} [${type.kind === "subtask" ? "↳" : ""}${type.name}]`
-      : issue.key;
+  const prefix = options.displayTypePrefix === true ? typeTitlePrefix(type) : null;
+  const title =
+    prefix !== null && !fields.summary.startsWith(prefix)
+      ? `${prefix}${fields.summary}`
+      : fields.summary;
   return {
     key: issue.key,
-    displayKey,
-    title: fields.summary,
+    displayKey: issue.key,
+    title,
     url: `${origin}/browse/${issue.key}`,
     author: actorOf(fields.reporter, options.avatars),
     state: toState(fields.status),
@@ -687,18 +691,35 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
       update: Effect.fn("JiraIssueTracker.update")(function* (input) {
         const key = yield* requireProjectKey("update", input);
         const text = yield* dialect;
-        if (input.body !== undefined) {
-          const current = yield* jira.getIssue(key);
-          if (text.loses(current.fields.description)) {
-            return yield* JiraApi.fail(
-              "update",
-              "failed",
-              "This description holds formatting Markdown cannot keep, such as attachments, mentions, panels or colored text. Edit it in Jira.",
-            );
-          }
+        const needsCurrent =
+          input.body !== undefined ||
+          (input.title !== undefined && text.deployment === "datacenter" && displayTypePrefix);
+        const current = needsCurrent ? yield* jira.getIssue(key) : null;
+        if (
+          input.body !== undefined &&
+          current !== null &&
+          text.loses(current.fields.description)
+        ) {
+          return yield* JiraApi.fail(
+            "update",
+            "failed",
+            "This description holds formatting Markdown cannot keep, such as attachments, mentions, panels or colored text. Edit it in Jira.",
+          );
         }
+        const syntheticPrefix =
+          current !== null && text.deployment === "datacenter" && displayTypePrefix
+            ? typeTitlePrefix(toIssueType(current.fields.issuetype))
+            : null;
+        const summary =
+          input.title !== undefined &&
+          syntheticPrefix !== null &&
+          current !== null &&
+          !current.fields.summary.startsWith(syntheticPrefix) &&
+          input.title.startsWith(syntheticPrefix)
+            ? input.title.slice(syntheticPrefix.length)
+            : input.title;
         yield* jira.updateIssue(key, {
-          ...(input.title === undefined ? {} : { summary: input.title }),
+          ...(summary === undefined ? {} : { summary }),
           ...(input.body === undefined ? {} : { description: text.fromMarkdown(input.body) }),
           ...(input.labels === undefined
             ? {}

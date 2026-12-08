@@ -47,12 +47,13 @@ function LinkedIssueRow({
   const trackerPresentation = issueTrackerPresentation(link.tracker);
   const state = detail === null ? null : issueStatePresentation(detail.state, detail.type);
   const Icon = state?.Icon ?? IssueGlyph.issue;
+  const displayKey = detail?.displayKey ?? link.displayKey;
   const title = detail?.title ?? link.title;
   const anchorProps = {
     href: link.url,
     target: "_blank",
     rel: "noopener noreferrer",
-    "aria-label": gt`Issue ${{ key: link.displayKey }}: ${{ title }}`,
+    "aria-label": gt`Issue ${{ key: displayKey }}: ${{ title }}`,
     onPointerEnter: preloadIssueDetailPanel,
     onFocus: preloadIssueDetailPanel,
     onClick: (event: MouseEvent<HTMLElement>) => {
@@ -136,7 +137,7 @@ function LinkedIssueRow({
     <>
       {glyph}
       <PullRequestRowLines
-        number={<span className={PULL_REQUEST_ROW_NUMBER_CLASS}>{link.displayKey}</span>}
+        number={<span className={PULL_REQUEST_ROW_NUMBER_CLASS}>{displayKey}</span>}
         title={title}
         status={status}
         meta={
@@ -170,7 +171,7 @@ function LinkedIssueRow({
       </SharedTooltipTrigger>
       <div className="flex h-5 min-w-0 items-center gap-1.5 ps-9 pe-2.5 text-xs text-muted-foreground">
         <span aria-hidden className="shrink-0 tabular-nums">
-          {link.displayKey}
+          {displayKey}
         </span>
         {trackerIcon}
         {status}

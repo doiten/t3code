@@ -383,12 +383,13 @@ describe("JiraIssueTracker on Data Center", () => {
   );
 
   it.effect(
-    "maps issue types, optional displayKey type prefixes, and caches bearer-fetched avatars",
+    "maps issue types, optional title type prefixes with safe edits, and caches bearer-fetched avatars",
     () =>
       Effect.gen(function* () {
         const pngBytes = new Uint8Array([137, 80, 78, 71]);
         const svgText = "<svg xmlns='http://www.w3.org/2000/svg'/>";
         let avatarFetches = 0;
+        let savedSummary: unknown;
         const { tracker, requests } = fakeDataCenter({
           "POST /search": () => ({
             total: 2,
@@ -425,6 +426,14 @@ describe("JiraIssueTracker on Data Center", () => {
               }),
             ],
           }),
+          "GET /issue/PROJ-2": () =>
+            issue("PROJ-2", {
+              issuetype: { name: "Sub-task", subtask: true },
+            }),
+          "PUT /issue/PROJ-2": ({ body }) => {
+            savedSummary = (body?.["fields"] as Record<string, unknown> | undefined)?.["summary"];
+            return undefined;
+          },
           "GET /jira/secure/useravatar": ({ query, authorization }) => {
             avatarFetches += 1;
             expect(authorization).toBe("Bearer pat");
@@ -456,9 +465,9 @@ describe("JiraIssueTracker on Data Center", () => {
           ),
         );
         const first = yield* api.listIssues(listInput);
-        expect(first.items.map((item) => [item.displayKey, item.type])).toEqual([
-          ["PROJ-1 [Story]", { name: "Story", kind: "story" }],
-          ["PROJ-2 [↳Sub-task]", { name: "Sub-task", kind: "subtask" }],
+        expect(first.items.map((item) => [item.displayKey, item.title, item.type])).toEqual([
+          ["PROJ-1", "[Story] Issue PROJ-1", { name: "Story", kind: "story" }],
+          ["PROJ-2", "[↳Sub-task] Issue PROJ-2", { name: "Sub-task", kind: "subtask" }],
         ]);
         expect(first.items[0]?.author?.avatarUrl).toBeNull();
         expect(first.items[0]?.assignees[0]?.avatarUrl).toBe(
@@ -469,6 +478,10 @@ describe("JiraIssueTracker on Data Center", () => {
         );
         expect(first.items[1]?.assignees[0]?.avatarUrl).toBeNull();
         expect(avatarFetches).toBe(3);
+
+        // Editing a prefixed title strips the synthetic prefix before writing back to Jira.
+        yield* api.update({ ...target, key: "PROJ-2", title: "[↳Sub-task] Renamed PROJ-2" });
+        expect(savedSummary).toBe("Renamed PROJ-2");
 
         // Repeat list hits the avatar cache without re-fetching images.
         yield* api.listIssues(listInput);
