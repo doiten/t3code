@@ -228,9 +228,15 @@ export function serverOrigin(server: string): string | null {
   return `${url.origin}${url.pathname.replace(/\/+$/u, "")}`;
 }
 
+/** Blank or `-` (for older clients that require a non-empty field) selects Jira Server / Data Center. */
+const cloudEmail = (credential: IssueTrackerCredential) => {
+  const trimmed = credential.fields["email"]?.trim() ?? "";
+  return trimmed === "-" ? "" : trimmed;
+};
+
 /** An account email makes the site Jira Cloud; without one it is a Data Center server. */
 const toSite = (operation: string, credential: IssueTrackerCredential) => {
-  const email = credential.fields["email"]?.trim() ?? "";
+  const email = cloudEmail(credential);
   if (email.length === 0) {
     const origin = serverOrigin(credential.fields["site"] ?? "");
     if (origin === null) {
@@ -258,7 +264,7 @@ const toSite = (operation: string, credential: IssueTrackerCredential) => {
 
 /** Where a credential's requests go, by the same rule as `toSite`. */
 export const credentialOrigin = (credential: IssueTrackerCredential) =>
-  (credential.fields["email"]?.trim() ? siteOrigin : serverOrigin)(credential.fields["site"] ?? "");
+  (cloudEmail(credential) ? siteOrigin : serverOrigin)(credential.fields["site"] ?? "");
 
 function retryAt(value: string | undefined, now: number): number | undefined {
   const seconds = /^\d+$/u.test(value?.trim() ?? "") ? Number(value) : Number.NaN;

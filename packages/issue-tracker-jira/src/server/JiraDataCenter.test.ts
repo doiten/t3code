@@ -246,6 +246,12 @@ describe("JiraIssueTracker on Data Center", () => {
       expect(new Set(requests.map((request) => request.origin))).toEqual(
         new Set(["http://192.0.2.10:8080"]),
       );
+      // `-` stands in for a blank email on older clients whose credential form requires every field.
+      const withPlaceholder = yield* api.probeCredential({
+        token: "pat_http",
+        fields: { site: "http://192.0.2.10:8080/", email: "-" },
+      });
+      expect(withPlaceholder.workspace).toBe("192.0.2.10:8080");
     }),
   );
 
