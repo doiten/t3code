@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { HttpClient, HttpClientResponse } from "effect/http";
@@ -338,6 +339,47 @@ describe("JiraIssueTracker on Data Center", () => {
       const page = yield* api.listIssues({ ...listInput, state: "all" });
       expect(page.nextCursor).toBeNull();
     }),
+  );
+
+  it.effect(
+    "applies configured custom assignee fields and excluded open statuses on Data Center",
+    () =>
+      Effect.gen(function* () {
+        const seenJql: string[] = [];
+        const { tracker } = fakeDataCenter({
+          "GET /user/search": () => [user("theo", "Theo")],
+          "POST /search": ({ body }) => {
+            seenJql.push(String(body?.["jql"] ?? ""));
+            return { total: 0, issues: [] };
+          },
+        });
+        const api = yield* tracker.pipe(
+          Effect.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({
+                env: {
+                  T3CODE_JIRA_EXTRA_ASSIGNEE_FIELDS:
+                    "cf[10001], customfield_10002, invalid field, cf[10001]",
+                  T3CODE_JIRA_EXCLUDE_STATUSES: "Archived",
+                },
+              }),
+            ),
+          ),
+        );
+        yield* api.listIssues({ ...listInput, involvement: "assigned", assignee: "Theo" });
+        expect(seenJql[0]).toBe(
+          'project = "PROJ" AND statusCategory != Done AND status != "Archived" ' +
+            "AND (assignee = currentUser() OR cf[10001] in (currentUser()) OR cf[10002] in (currentUser())) " +
+            'AND (assignee = "theo" OR cf[10001] in ("theo") OR cf[10002] in ("theo")) ' +
+            "ORDER BY updated DESC",
+        );
+        yield* api.listIssues({ ...listInput, state: "closed", involvement: "assigned" });
+        expect(seenJql[1]).toBe(
+          'project = "PROJ" AND statusCategory = Done ' +
+            "AND (assignee = currentUser() OR cf[10001] in (currentUser()) OR cf[10002] in (currentUser())) " +
+            "ORDER BY updated DESC",
+        );
+      }),
   );
 
   it.effect("reads an issue in markdown with its moves, changelog and comments", () =>

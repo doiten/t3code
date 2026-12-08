@@ -4,6 +4,7 @@
  * issue moves only along the transitions its workflow offers from where it stands, so those are
  * the states a detail lists.
  */
+import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -264,10 +265,48 @@ function toEvents(histories: ReadonlyArray<JiraApi.JiraHistory>): IssueEvent[] {
 /** A JQL string literal. */
 const quoted = (value: string) => `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
 
-function involvementClause(involvement: IssueInvolvement): string | null {
+const JiraQueryConfig = Config.all({
+  extraAssigneeFields: Config.String("T3CODE_JIRA_EXTRA_ASSIGNEE_FIELDS").pipe(
+    Config.withDefault(""),
+  ),
+  excludeStatuses: Config.String("T3CODE_JIRA_EXCLUDE_STATUSES").pipe(Config.withDefault("")),
+});
+
+/** Normalizes comma-separated custom user fields (`cf[10001]` or `customfield_10001`) for JQL. */
+function parseExtraAssigneeFields(raw: string): ReadonlyArray<string> {
+  const seen = new Set<string>();
+  for (const entry of raw.split(",")) {
+    const trimmed = entry.trim();
+    const match = /^cf\[(\d+)\]$/iu.exec(trimmed) ?? /^customfield_(\d+)$/iu.exec(trimmed);
+    if (match !== null) seen.add(`cf[${match[1]}]`);
+  }
+  return [...seen];
+}
+
+const parseStatusList = (raw: string): ReadonlyArray<string> => [
+  ...new Set(
+    raw
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter((entry) => entry.length > 0),
+  ),
+];
+
+function assigneeClause(expression: string, extraFields: ReadonlyArray<string>): string {
+  if (extraFields.length === 0) return `assignee = ${expression}`;
+  return `(${[
+    `assignee = ${expression}`,
+    ...extraFields.map((field) => `${field} in (${expression})`),
+  ].join(" OR ")})`;
+}
+
+function involvementClause(
+  involvement: IssueInvolvement,
+  extraAssigneeFields: ReadonlyArray<string>,
+): string | null {
   switch (involvement) {
     case "assigned":
-      return "assignee = currentUser()";
+      return assigneeClause("currentUser()", extraAssigneeFields);
     case "authored":
       return "reporter = currentUser()";
     // Jira cannot search for mentions of a person; watching is the nearest it keeps.
@@ -291,6 +330,9 @@ const findByName = (users: ReadonlyArray<JiraApi.JiraUser>, named: string) =>
 export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraApi> = Effect.gen(
   function* () {
     const jira = yield* JiraApi.JiraApi;
+    const queryConfig = yield* JiraQueryConfig.pipe(Effect.orDie);
+    const extraAssigneeFields = parseExtraAssigneeFields(queryConfig.extraAssigneeFields);
+    const excludeStatuses = parseStatusList(queryConfig.excludeStatuses);
     const dialect = jira.deployment.pipe(
       Effect.map((deployment) => (deployment === "cloud" ? CLOUD : DATA_CENTER)),
     );
@@ -403,7 +445,9 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
 
       listIssues: Effect.fn("JiraIssueTracker.listIssues")(function* (input) {
         const project = projectKey(input.scope);
-        const origin = yield* jira.origin;
+        const [origin, deployment] = yield* Effect.all([jira.origin, jira.deployment]);
+        const serverAssigneeFields = deployment === "datacenter" ? extraAssigneeFields : [];
+        const serverExcludeStatuses = deployment === "datacenter" ? excludeStatuses : [];
         // The filter names a person as issues do; JQL is only exact about an account id.
         const assignee =
           input.assignee === undefined
@@ -427,9 +471,16 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
             `project = ${quoted(project)}`,
             ...(input.state === "all"
               ? []
-              : [`statusCategory ${input.state === "closed" ? "=" : "!="} Done`]),
-            ...[involvementClause(input.involvement)].filter((clause) => clause !== null),
-            ...(assignee === null ? [] : [`assignee = ${quoted(assignee)}`]),
+              : [
+                  `statusCategory ${input.state === "closed" ? "=" : "!="} Done`,
+                  ...(input.state === "open"
+                    ? serverExcludeStatuses.map((status) => `status != ${quoted(status)}`)
+                    : []),
+                ]),
+            ...[involvementClause(input.involvement, serverAssigneeFields)].filter(
+              (clause) => clause !== null,
+            ),
+            ...(assignee === null ? [] : [assigneeClause(quoted(assignee), serverAssigneeFields)]),
             ...(input.labels ?? []).map((label) => `labels = ${quoted(label)}`),
             ...(input.query === undefined
               ? []
@@ -529,6 +580,7 @@ export const make: Effect.Effect<StandaloneIssueTrackerApi, never, JiraApi.JiraA
         // Jira files nothing without a type; a Task is the one nearly every project has.
         const type =
           types.find((candidate) => candidate.name === "Task") ??
+          types.find((candidate) => candidate.name === "任务") ??
           types.find((candidate) => !candidate.subtask);
         if (type === undefined) {
           return yield* JiraApi.fail(
