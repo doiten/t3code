@@ -1,6 +1,8 @@
 name: Jira Windows release
 
 on:
+  schedule:
+    - cron: "17 */6 * * *"
   push:
     branches: [main]
     paths:
@@ -25,7 +27,42 @@ jobs:
       run:
         shell: pwsh
     steps:
+      - name: Check the latest official stable release
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $repo = "repos/$env:GITHUB_REPOSITORY"
+          $current = gh api "$repo/contents/.github/jira-version?ref=$env:GITHUB_SHA" -H 'Accept: application/vnd.github.raw+json'
+          $latest = gh api repos/pingdotgg/t3code/releases/latest | ConvertFrom-Json
+          if ($current -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$' -or $latest.draft -or $latest.prerelease -or
+              $latest.tag_name -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw 'Expected a stable upstream release and a numeric fork version.'
+          }
+          $version = $latest.tag_name.Substring(1)
+          if ([version]$version -lt [version]$current) { throw "Refusing downgrade from $current to $version." }
+          $name = "t3-$version-win32-x64.zip"
+          $tag = "jira-v$version"
+          $existing = @(gh api --paginate "$repo/releases?per_page=100" --jq '.[] | @json')
+          $matchesForTag = @($existing | ConvertFrom-Json | Where-Object tag_name -eq $tag)
+          if ($matchesForTag.Count) {
+            $files = ($matchesForTag[0].assets | Where-Object state -eq 'uploaded').name
+            if ($matchesForTag.Count -ne 1 -or !$matchesForTag[0].draft -or $version -ne $current -or
+                $name -notin $files -or 'SHA256SUMS' -notin $files) {
+              throw "Inspect existing release $tag. It is incomplete or inconsistent with main."
+            }
+            "Already up to date. Keeping $tag unchanged." >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          $files = ($latest.assets | Where-Object state -eq 'uploaded').name
+          if ($name -notin $files -or 'SHA256SUMS' -notin $files) {
+            throw "Upstream Windows assets for v$version are not ready yet."
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        if: steps.plan.outputs.version
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -34,23 +71,39 @@ jobs:
             !/.repos/
           sparse-checkout-cone-mode: false
 
-      - name: Verify upstream version and check existing releases
-        id: plan
+      - name: Merge the stable tag in the runner checkout
+        if: steps.plan.outputs.version
         env:
-          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $version = (Get-Content -Raw .github/jira-version).Trim()
-          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid stable version' }
-          $tag = "jira-v$version"
-          $existing = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name'
-          if ($existing -contains $tag) {
-            "Release $tag already exists. Keeping it unchanged." >> $env:GITHUB_STEP_SUMMARY
-            exit 0
+          $version = $env:VERSION
+          $tag = "refs/tags/v$version"
+          git config core.longpaths true
+          git remote add upstream https://github.com/pingdotgg/t3code.git
+          git fetch --no-tags --filter=blob:none upstream "${tag}:${tag}"
+          if ($version -ne (Get-Content -Raw .github/jira-version).Trim()) {
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            # The fork controls its own Actions. GITHUB_TOKEN cannot install workflow changes.
+            $PSNativeCommandUseErrorActionPreference = $false
+            git merge --no-ff --no-commit $tag
+            $mergeExit = $LASTEXITCODE
+            $PSNativeCommandUseErrorActionPreference = $true
+            if ($mergeExit -ne 0 -and ($mergeExit -ne 1 -or !(Test-Path .git/MERGE_HEAD))) {
+              throw "Could not merge $tag."
+            }
+            git restore --source=HEAD --staged --worktree -- .github/workflows
+            $conflicts = git diff --name-only --diff-filter=U
+            if ($conflicts) { throw "Manual merge needed for $tag in $conflicts. main is unchanged." }
+            Set-Content .github/jira-version $version -Encoding ascii
+            git add .github/jira-version
+            git commit -m "build: sync Jira fork with upstream v$version"
           }
-          git fetch --no-tags --filter=blob:none https://github.com/pingdotgg/t3code.git "refs/tags/v${version}:refs/tags/v${version}"
-          git merge-base --is-ancestor "refs/tags/v$version" HEAD
-          "version=$version" >> $env:GITHUB_OUTPUT
+          git merge-base --is-ancestor $tag HEAD
+          foreach ($key in 'EXTRA_ASSIGNEE_FIELDS', 'EXCLUDE_STATUSES', 'DISPLAY_TYPE_PREFIX', 'ENRICHMENT_URL', 'LABEL_COLORS') {
+            git grep -q "T3CODE_JIRA_$key" -- packages/issue-tracker-jira/src/server/JiraIssueTracker.ts
+          }
 
       - name: Set up Vite+ and the pinned Node runtime
         if: steps.plan.outputs.version
@@ -83,5 +136,13 @@ jobs:
           $name = "t3-$env:VERSION-win32-x64.zip"
           $hash = (Get-FileHash "$dir/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
           if ((Get-Content -Raw "$dir/SHA256SUMS").Trim() -cne "$hash  $name") { throw 'Checksum mismatch' }
-          gh release create "jira-v$env:VERSION" "$dir/$name" "$dir/SHA256SUMS" --draft --target $env:GITHUB_SHA --title "Personal Jira build $env:VERSION (Windows x64)" --notes "Unofficial personal build based on T3 Code. Keep this draft private. Source commit $env:GITHUB_SHA."
-          "Prepared Jira $env:VERSION from $env:GITHUB_SHA. SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
+          $commit = git rev-parse HEAD
+          if ($commit -ne $env:GITHUB_SHA) {
+            gh auth setup-git --hostname github.com
+            git -c push.negotiate=true push origin HEAD:refs/heads/main
+          }
+          if (((git ls-remote origin refs/heads/main) -split '\s+')[0] -ne $commit) {
+            throw 'main changed during the build. Retry from the latest commit.'
+          }
+          gh release create "jira-v$env:VERSION" "$dir/$name" "$dir/SHA256SUMS" --draft --target $commit --title "Personal Jira build $env:VERSION (Windows x64)" --notes "Unofficial personal build based on T3 Code. Keep this draft private. Source commit $commit."
+          "Prepared Jira $env:VERSION from $commit. SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
