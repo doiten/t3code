@@ -1,0 +1,87 @@
+name: Jira Windows release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/jira-version
+      - .github/workflows/jira-windows.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: jira-windows-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'doiten/t3code' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Verify upstream version and check existing releases
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $version = (Get-Content -Raw .github/jira-version).Trim()
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid stable version' }
+          $tag = "jira-v$version"
+          $existing = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name'
+          if ($existing -contains $tag) {
+            "Release $tag already exists. Keeping it unchanged." >> $env:GITHUB_STEP_SUMMARY
+            exit 0
+          }
+          git fetch --no-tags --filter=blob:none https://github.com/pingdotgg/t3code.git "refs/tags/v${version}:refs/tags/v${version}"
+          git merge-base --is-ancestor "refs/tags/v$version" HEAD
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Set up Vite+ and the pinned Node runtime
+        if: steps.plan.outputs.version
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: package.json
+          cache: false
+          run-install: false
+
+      - name: Test, build and smoke-test the Windows archive
+        if: steps.plan.outputs.version
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          NODE_OPTIONS: --max-old-space-size=8192
+          T3CODE_HOME: ${{ runner.temp }}\jira-test
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          vp install --frozen-lockfile
+          node scripts/jira-windows.ts --release $env:VERSION
+
+      # A public Actions artifact would expose the personal build even with a draft release.
+      - name: Upload the verified archive to a maintainer-only draft
+        if: steps.plan.outputs.version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dir = "release/jira/v$env:VERSION"
+          $name = "t3-$env:VERSION-win32-x64.zip"
+          $hash = (Get-FileHash "$dir/$name" -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content -Raw "$dir/SHA256SUMS").Trim() -cne "$hash  $name") { throw 'Checksum mismatch' }
+          gh release create "jira-v$env:VERSION" "$dir/$name" "$dir/SHA256SUMS" --draft --target $env:GITHUB_SHA --title "Personal Jira build $env:VERSION (Windows x64)" --notes "Unofficial personal build based on T3 Code. Keep this draft private. Source commit $env:GITHUB_SHA."
+          "Prepared Jira $env:VERSION from $env:GITHUB_SHA. SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
