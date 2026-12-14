@@ -11,7 +11,7 @@ try {
         "pnpm@$(pnpm --version)" -ne $manifest.packageManager) {
         throw "Use Node $($manifest.engines.node) and $($manifest.packageManager) from package.json."
     }
-    vp i --frozen-lockfile
+    vp i --frozen-lockfile --prefer-offline
     node scripts/jira-windows.ts @args
 } finally {
     $env:PATH = $previousPath
