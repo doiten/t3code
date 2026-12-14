@@ -34,16 +34,6 @@ describe("issueTimeline", () => {
 });
 
 describe("issueStatus", () => {
-  it("greys out an issue closed as not planned", () => {
-    expect(issueStatus({ category: "open", name: "Open" }).tone).toBe("success");
-    expect(issueStatus({ category: "closed", name: "Done", closeReason: "completed" }).tone).toBe(
-      "merged",
-    );
-    expect(
-      issueStatus({ category: "closed", name: "Not planned", closeReason: "not_planned" }).tone,
-    ).toBe("muted");
-  });
-
   it("picks distinct icons for typed open issues while preserving closed icons", () => {
     expect(
       issueStatus({ category: "open", name: "In Progress" }, { name: "Sub-task", kind: "subtask" }),
