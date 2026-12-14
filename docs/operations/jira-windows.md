@@ -12,7 +12,7 @@
 T3CODE_RELEASE_BASE_URL=https://github.com/doiten/t3code/releases/download
 ```
 
-这样后台更新会先用已准备好的本地版本。缺少对应版本时，只会向 fork 请求。公开下载地址不能访问草稿，因此需要先运行下方下载脚本。已有的官方缓存也会被复用，更新前务必确认准备步骤成功。受管理的更新策略可能覆盖此设置。单独运行的 `t3 update` 不读取该服务配置，请避免用它升级。恢复官方源时删除上面一行并重启服务。
+这样后台更新会先用已准备好的本地版本。缺少对应版本时，只会向 fork 请求。公开下载地址不能访问草稿，请等待本机任务准备好或使用下方手动下载命令。已有的官方缓存也会被复用，更新前务必确认准备步骤成功。受管理的更新策略可能覆盖此设置。单独运行的 `t3 update` 不读取该服务配置，请避免用它升级。恢复官方源时删除上面一行并重启服务。
 
 ## GitHub 自动同步与构建
 
@@ -28,7 +28,26 @@ T3CODE_RELEASE_BASE_URL=https://github.com/doiten/t3code/releases/download
 - 推送成功但尚未创建草稿时，下次检查会补建。已有草稿缺少附件时，先检查内容，确认残缺后删除该草稿并重跑。工作流不会覆盖已有版本。
 - [GitHub 计划任务](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule)可能延迟。公开仓库连续 60 天没有活动时，GitHub 会停用定时工作流，届时可在 Actions 中重新启用。
 
-## 下载和准备更新
+## 本机自动准备更新
+
+在仓库根目录执行一次以下命令。它将两个脚本复制到 `%LOCALAPPDATA%\Doiten\JiraUpdater`，以当前用户注册 Windows 计划任务并立即检查。更新脚本后重新执行即可替换本机副本。
+
+```powershell
+pwsh -File scripts/watch-jira-windows.ps1 -Register
+```
+
+任务在登录时和本地时间 02:47、08:47、14:47、20:47 运行。它直接读取 fork 的 `main`，无需拉取代码或切换本地分支。只有版本高于当前后台时，才下载维护者草稿并校验提交和附件。已安装的版本不会被覆盖，任务也不会重启服务。
+
+收到 Windows 通知后，在 T3 中确认后台更新的目标版本与通知一致，再选择空闲时间更新。连续三次检查失败也会收到通知。用下面的命令查看最近一次检查结果或立即重试。
+
+```powershell
+Get-Content "$env:LOCALAPPDATA\Doiten\JiraUpdater\status.json"
+Start-ScheduledTask -TaskName Doiten-Jira-Update
+```
+
+如需暂停，运行 `Disable-ScheduledTask -TaskName Doiten-Jira-Update`。恢复时运行 `Enable-ScheduledTask -TaskName Doiten-Jira-Update`。删除计划任务使用 `Unregister-ScheduledTask -TaskName Doiten-Jira-Update`，不会影响现有运行时。
+
+## 手动下载和准备更新
 
 在目标机器上同步 fork 后运行下列命令。脚本只接受当前分支历史中的构建，下载中断时尝试续传，核对 GitHub 附件摘要及压缩包校验和，并保存在 `release/cloud/v<版本>/`。省略 `-StageHome` 即可只下载。
 
