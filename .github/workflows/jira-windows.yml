@@ -144,5 +144,5 @@ jobs:
           if (((git ls-remote origin refs/heads/main) -split '\s+')[0] -ne $commit) {
             throw 'main changed during the build. Retry from the latest commit.'
           }
-          gh release create "jira-v$env:VERSION" "$dir/$name" "$dir/SHA256SUMS" --draft --target $commit --title "Personal Jira build $env:VERSION (Windows x64)" --notes "Unofficial personal build based on T3 Code. Keep this draft private. Source commit $commit."
+          gh release create --repo "$env:GITHUB_REPOSITORY" "jira-v$env:VERSION" "$dir/$name" "$dir/SHA256SUMS" --draft --target $commit --title "Personal Jira build $env:VERSION (Windows x64)" --notes "Unofficial personal build based on T3 Code. Keep this draft private. Source commit $commit."
           "Prepared Jira $env:VERSION from $commit. SHA-256 $hash" >> $env:GITHUB_STEP_SUMMARY
