@@ -91,7 +91,8 @@ def verified_module(local, version):
     runtime = HOME / 'runtime' / 'versions' / version
     stem = f't3-{version}-win32-x64'
     archive = local / 'Doiten' / 'JiraUpdater' / 'cache' / ('v' + version) / (stem + '.zip')
-    digest = (runtime / '.jira-digest').read_text().strip()
+    # PowerShell Get-FileHash writes uppercase hex, hashlib returns lowercase.
+    digest = (runtime / '.jira-digest').read_text().strip().lower()
     with archive.open('rb') as stream:
         if 'sha256:' + file_digest(stream, 'sha256').hexdigest() != digest:
             raise ValueError('Runtime digest mismatch')
