@@ -26,6 +26,62 @@ const sha256 = Effect.fn("jira.sha256")(function* (file: string) {
   return Hex.encode(new Uint8Array(digest));
 });
 
+const encodeFixedForward = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({ version: Schema.String, before: Schema.String, after: Schema.String }),
+  ),
+);
+
+// The desktop updates independently of the Jira runtime. Ship only the version-matched
+// tunnel module, with its exact stock counterpart for the optional Windows companion.
+export const buildFixedForward = Effect.fn("jira.buildFixedForward")(function* (
+  root: string,
+  version: string,
+  output: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const scratch = yield* fs.makeTempDirectoryScoped({ prefix: "t3-tunnel-" });
+  const desktop = path.join(root, "apps/desktop");
+  const stockPath = path.join(scratch, "LoopbackTunnel.ts");
+  const upstream = yield* spawner.string(
+    ChildProcess.make("git", ["show", `v${version}:apps/desktop/src/preview/LoopbackTunnel.ts`], {
+      cwd: root,
+    }),
+  );
+  yield* fs.writeFileString(stockPath, upstream);
+  const build = Effect.fn("jira.packTunnel")(function* (baseline: boolean) {
+    const [bin, args] = vitePlusCommand(["pack"]);
+    const code = yield* spawner.exitCode(
+      ChildProcess.make(bin, args, {
+        cwd: desktop,
+        extendEnv: true,
+        env: { T3CODE_DESKTOP_DEV: "0", T3CODE_JIRA_STOCK_TUNNEL: baseline ? stockPath : "" },
+        stdout: "inherit",
+        stderr: "inherit",
+      }),
+    );
+    if (code !== 0) return yield* new JiraBuildError({ message: "Desktop pack failed" });
+    const bundle = yield* fs.readFileString(path.join(desktop, "dist-electron/main.cjs"));
+    const marker = "// src/preview/LoopbackTunnel.ts\n";
+    const start = bundle.indexOf(marker);
+    const end = bundle.indexOf("\n// src/", start + marker.length);
+    if (start < 0 || end < 0 || start !== bundle.lastIndexOf(marker))
+      return yield* new JiraBuildError({ message: "Cannot isolate the desktop tunnel module" });
+    return bundle.slice(start, end);
+  });
+  const before = yield* build(true);
+  const after = yield* build(false);
+  if (before.includes("fixed-forward.json") || !after.includes("fixed-forward.json"))
+    return yield* new JiraBuildError({ message: "Unexpected desktop tunnel build" });
+  yield* fs.makeDirectory(output, { recursive: true });
+  yield* fs.writeFileString(
+    path.join(output, "fixed-forward.json"),
+    yield* encodeFixedForward({ version, before, after }),
+  );
+});
+
 export const buildJiraWindows = Effect.fn("jira.buildWindows")(function* (input: {
   release: string;
   stageHome: Option.Option<string>;
@@ -90,6 +146,7 @@ export const buildJiraWindows = Effect.fn("jira.buildWindows")(function* (input:
       "packages/issue-tracker-jira/src/server",
       "apps/server/src/issue/IssueTrackerConnections.test.ts",
       "apps/mobile-nitro/src/features/issues/issuePresentation.test.ts",
+      "apps/desktop/src/preview/LoopbackTunnel.test.ts",
     ]),
   );
   yield* run(process.execPath, ["apps/server/scripts/cli.ts", "build-exe"]);
@@ -131,6 +188,9 @@ export const buildJiraWindows = Effect.fn("jira.buildWindows")(function* (input:
   const content = path.join(scratch, stem);
   yield* fs.copyFile(path.join(root, "apps/server/dist-exe/t3.exe"), path.join(content, "t3.exe"));
   yield* fs.copy(path.join(root, "apps/web/dist"), path.join(content, "client"));
+  const addon = path.join(content, "desktop-addon");
+  yield* fs.copy(path.join(root, "packaging/windows-orca"), addon);
+  yield* buildFixedForward(root, version, addon);
   const candidate = path.join(scratch, filename);
   yield* run(tar, ["-acf", candidate, "--exclude=*.map", "-C", scratch, stem]);
   yield* run(process.execPath, [

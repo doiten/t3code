@@ -29,6 +29,7 @@ import * as Semaphore from "effect/Semaphore";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Socket from "effect/socket/Socket";
 
+import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { PREVIEW_TUNNEL_ACCESS_REQUEST_CHANNEL } from "../ipc/channels.ts";
 
@@ -38,6 +39,41 @@ const MAX_FORWARD_CONNECTIONS = 64;
 const CONNECT_TIMEOUT = "10 seconds";
 const OWNER_LOOKUP_TIMEOUT = "5 seconds";
 const EPHEMERAL_BIND_ATTEMPTS = 8;
+
+interface FixedForward {
+  readonly environmentId: EnvironmentId;
+  readonly remotePort: number;
+  readonly localPort: number;
+}
+
+function parseFixedForward(raw: string): FixedForward | null {
+  try {
+    const value: unknown = JSON.parse(raw);
+    if (
+      !value ||
+      typeof value !== "object" ||
+      !("environmentId" in value) ||
+      !("localPort" in value) ||
+      !("remotePort" in value)
+    )
+      return null;
+    const { environmentId, localPort, remotePort } = value;
+    const isPort = (port: unknown): port is number =>
+      typeof port === "number" && Number.isInteger(port) && port > 0 && port <= 65535;
+    if (
+      typeof environmentId !== "string" ||
+      !/^[a-zA-Z0-9_-]{1,128}$/.test(environmentId) ||
+      !isPort(localPort) ||
+      localPort < 1024 ||
+      !isPort(remotePort) ||
+      localPort === remotePort
+    )
+      return null;
+    return { environmentId: environmentId as EnvironmentId, localPort, remotePort };
+  } catch {
+    return null;
+  }
+}
 
 const REPLY_SUCCEEDED = 0;
 const REPLY_FAILURE = 1;
@@ -342,6 +378,16 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const net = yield* NetService.NetService;
   const listenerScope = yield* Effect.scope;
+  const desktop = yield* Effect.serviceOption(DesktopEnvironment.DesktopEnvironment);
+  let fixed: FixedForward | null = null;
+  if (Option.isSome(desktop)) {
+    const config = desktop.value.path.join(desktop.value.stateDir, "fixed-forward.json");
+    const raw = yield* fileSystem.readFileString(config).pipe(Effect.option);
+    if (Option.isSome(raw)) {
+      fixed = parseFixedForward(raw.value);
+      if (!fixed) yield* Effect.logWarning("Ignoring invalid fixed-forward.json");
+    }
+  }
   const routing = yield* Semaphore.make(1);
   const forwarding = yield* Semaphore.make(1);
   const forwarded = new Map<
@@ -597,11 +643,18 @@ const make = Effect.gen(function* () {
           message: "Every ephemeral port tried is already served over IPv6 here.",
         });
       });
+      const pinned =
+        fixed?.environmentId === environmentId && fixed.remotePort === remotePort
+          ? fixed.localPort
+          : null;
+      // A client saves a fixed address. Never silently bind a different one on conflict.
       const server = yield* (
-        (yield* servedOverIpv6(remotePort)) ? bindEphemeral : bind(remotePort)
+        pinned !== null
+          ? bind(pinned)
+          : ((yield* servedOverIpv6(remotePort)) ? bindEphemeral : bind(remotePort)).pipe(
+              Effect.catch(() => bindEphemeral),
+            )
       ).pipe(
-        // Taken here, or privileged: any free port still reaches the environment's.
-        Effect.catch(() => bindEphemeral),
         Effect.onError(() => Scope.close(scope, Exit.void)),
         Effect.mapError(
           (cause) => new LoopbackTunnelForwardError({ environmentId, port: remotePort, cause }),
@@ -694,6 +747,23 @@ const make = Effect.gen(function* () {
     const answer = pending.get(requestId);
     return answer ? Deferred.succeed(answer, url).pipe(Effect.asVoid) : Effect.void;
   };
+
+  if (fixed) {
+    const target = fixed;
+    // The window and its authenticated route usually appear after this layer starts.
+    // Once bound, serveForward obtains a fresh route on every new TCP connection.
+    yield* Effect.forkScoped(
+      Effect.gen(function* () {
+        let delay = 1000;
+        while (true) {
+          const started = yield* forward(target).pipe(Effect.option);
+          if (Option.isSome(started)) return;
+          yield* Effect.sleep(delay);
+          delay = Math.min(30000, delay * 2);
+        }
+      }),
+    );
+  }
 
   return LoopbackTunnel.of({
     route,

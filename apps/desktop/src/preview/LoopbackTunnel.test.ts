@@ -11,12 +11,15 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 
+import * as DesktopConfig from "../app/DesktopConfig.ts";
+import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as LoopbackTunnel from "./LoopbackTunnel.ts";
 
@@ -86,6 +89,7 @@ const unusedPort = Effect.promise(
 );
 
 type HostLayer =
+  | Layer.Layer<DesktopEnvironment.DesktopEnvironment>
   | Layer.Layer<FileSystem.FileSystem>
   | Layer.Layer<ChildProcessSpawner.ChildProcessSpawner>
   | Layer.Layer<never>;
@@ -465,6 +469,51 @@ it.effect("forwards a port over the tunnel on the same local port until stopped"
     expect(yield* tunnel.forwards).toEqual([]);
     expect(announced).toEqual([[remotePort], []]);
   }),
+);
+
+it.effect("restores the exact local port and uses the current tunnel on reconnect", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped();
+    const stateDir = path.join(baseDir, "userdata");
+    yield* fs.makeDirectory(stateDir);
+    const first = yield* listenEndpoint;
+    const second = yield* listenEndpoint;
+    const localPort = yield* unusedPort;
+    const remotePort = localPort === 6768 ? 6769 : 6768;
+    const environmentId = EnvironmentId.make("remote");
+    const rule = { environmentId, remotePort, localPort };
+    yield* fs.writeFileString(path.join(stateDir, "fixed-forward.json"), JSON.stringify(rule));
+    let active = first;
+    const tunnel = yield* makeTunnel(
+      () => `ws://127.0.0.1:${addressPort(active.server)}/api/preview/tunnel`,
+      DesktopEnvironment.layer({
+        dirname: baseDir,
+        homeDirectory: baseDir,
+        appPath: baseDir,
+        resourcesPath: baseDir,
+        platform: "win32",
+        processArch: "x64",
+        isPackaged: true,
+        appVersion: "0.0.1",
+        runningUnderArm64Translation: false,
+      }).pipe(
+        Layer.provide(
+          Layer.mergeAll(NodeServices.layer, DesktopConfig.layerTest({ T3CODE_HOME: baseDir })),
+        ),
+        Layer.orDie,
+      ),
+    );
+    const ready = yield* Queue.unbounded<void>();
+    yield* tunnel.subscribeForwards(() => Queue.offer(ready, undefined).pipe(Effect.asVoid));
+    if ((yield* tunnel.forwards).length === 0) yield* Queue.take(ready);
+    expect(yield* tunnel.forwards).toEqual([rule]);
+    expect(yield* exchange(localPort, Uint8Array.of(1))).toEqual([0xee, 1]);
+    active = second;
+    expect(yield* exchange(localPort, Uint8Array.of(2))).toEqual([0xee, 2]);
+    expect(second.requests.at(-1)).toBe(`/api/preview/tunnel?port=${remotePort}`);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 const hasIpv6Loopback = await new Promise<boolean>((resolve) => {

@@ -1,4 +1,6 @@
 import "vite-plus/test/config";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Rolldown runs this load hook outside the app's Effect runtime.
+import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 
 import type { DesktopBridge } from "@t3tools/contracts";
@@ -9,6 +11,7 @@ import { isDesktopRuntimeExternalDependency } from "../../scripts/lib/desktop-ex
 import { loadRepoEnv } from "../../scripts/lib/public-config.ts";
 
 const repoEnv = loadRepoEnv();
+const stockTunnel = process.env.T3CODE_JIRA_STOCK_TUNNEL;
 const domTests = ["src/preview/PickPreload.test.ts"];
 
 // Install only bundle externals; the server bundle already carries its dependency tree.
@@ -99,6 +102,18 @@ export default defineConfig({
       define: publicConfigDefine,
       // Main only uses a small set of schemas; avoid pulling unused client/RPC re-exports at boot.
       inputOptions: {
+        // The personal Windows release compares two builds without editing the checkout.
+        plugins: stockTunnel
+          ? [
+              {
+                name: "t3code:stock-loopback-tunnel",
+                load: (id) =>
+                  /[\\/]preview[\\/]LoopbackTunnel\.ts$/.test(id)
+                    ? NodeFSP.readFile(stockTunnel, "utf8")
+                    : null,
+              },
+            ]
+          : [],
         treeshake: {
           moduleSideEffects: [
             { test: /[\\/]packages[\\/]contracts[\\/]src[\\/][^\\/]+\.ts$/, sideEffects: false },
