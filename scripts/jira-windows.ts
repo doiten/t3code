@@ -77,7 +77,25 @@ export const buildFixedForward = Effect.fn("jira.buildFixedForward")(function* (
   const after = yield* build(false);
   if (before.includes("fixed-forward.json") || !after.includes("fixed-forward.json"))
     return yield* new JiraBuildError({ message: "Unexpected desktop tunnel build" });
-  yield* fs.makeDirectory(output, { recursive: true });
+  // A local bridge directory may contain a paired device, logs and task backups.
+  // Fail the build if a required source disappears and never archive runtime state.
+  for (const file of [
+    "README.md",
+    "bridge.py",
+    "desktop_addon.py",
+    "peer.py",
+    "requirements.txt",
+    "enroll.py",
+    "probe.py",
+    "auto/update.py",
+    "auto/handoff.ps1",
+    "auto/notice.ps1",
+    "auto/register.ps1",
+  ]) {
+    const target = path.join(output, file);
+    yield* fs.makeDirectory(path.dirname(target), { recursive: true });
+    yield* fs.copyFile(path.join(root, "packaging/windows-orca", file), target);
+  }
   yield* fs.writeFileString(
     path.join(output, "fixed-forward.json"),
     yield* encodeFixedForward({ version, before, after }),
@@ -191,7 +209,6 @@ export const buildJiraWindows = Effect.fn("jira.buildWindows")(function* (input:
   yield* fs.copyFile(path.join(root, "apps/server/dist-exe/t3.exe"), path.join(content, "t3.exe"));
   yield* fs.copy(path.join(root, "apps/web/dist"), path.join(content, "client"));
   const addon = path.join(content, "desktop-addon");
-  yield* fs.copy(path.join(root, "packaging/windows-orca"), addon);
   yield* buildFixedForward(root, version, addon);
   const candidate = path.join(scratch, filename);
   yield* run(tar, ["-acf", candidate, "--exclude=*.map", "-C", scratch, stem]);

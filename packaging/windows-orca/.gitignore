@@ -1,0 +1,10 @@
+*.dpapi
+*.log*
+*.asar
+*.json
+*.xml
+*.lock
+*.bak
+__pycache__/
+auto/test/
+auto/pause
