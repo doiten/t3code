@@ -8,18 +8,18 @@ import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import {
-  type IssueActor,
-  type IssueCapabilities,
-  type IssueComment,
-  type IssueEvent,
-  type IssueInvolvement,
-  type IssueKind,
-  type IssueState,
-  type IssueType,
-  type IssueViewerPermissions,
-  type StandaloneIssueTrackerDescriptor,
-} from "@t3tools/contracts";
+import type {
+  IssueActor,
+  IssueCapabilities,
+  IssueComment,
+  IssueEvent,
+  IssueInvolvement,
+  IssueKind,
+  IssueState,
+  IssueType,
+  IssueViewerPermissions,
+  StandaloneIssueTrackerDescriptor,
+} from "@t3tools/contracts/issue";
 import type {
   IssueTrackerError,
   StandaloneIssueTrackerApi,

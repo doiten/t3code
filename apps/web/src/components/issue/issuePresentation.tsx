@@ -1,4 +1,4 @@
-import type { IssueKind, IssueState, IssueTrackerKind, IssueType } from "@t3tools/contracts";
+import type { IssueKind, IssueState, IssueTrackerKind, IssueType } from "@t3tools/contracts/issue";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import {
   BookmarkIcon,

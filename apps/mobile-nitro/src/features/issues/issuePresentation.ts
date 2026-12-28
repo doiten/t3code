@@ -6,7 +6,7 @@ import type {
   IssueKind,
   IssueState,
   IssueType,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/issue";
 
 import type { MessageResolver } from "../../i18n/messages.ts";
 
